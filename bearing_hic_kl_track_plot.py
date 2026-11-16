@@ -3,7 +3,12 @@
 bearing_hic_kl_track_plot_v10.py
 
 Authors: Katharina E. Hayer and Claude (Anthropic), co-created.
-Version: v12, 2026-11-13.
+Version: v13, 2026-11-13.
+
+v13 changes from v12 (2026-11-13):
+  - Regions row: taller row and one full line of height per label tier
+    (v12 tiers were closer than the font height and still touched);
+    wider text-width estimate.
 
 v12 changes from v11 (2026-11-13):
   - Regions row: all labels above their boxes on leader lines, height
@@ -797,7 +802,7 @@ def main():
     # are visually close to the chromatin maps. They previously sat at the
     # very top of the figure (too far from the per-track panels below).
     if anno_regions:
-        panels.append(("anno", 0.55 * PER_UNIT_IN, None))
+        panels.append(("anno", 1.1 * PER_UNIT_IN, None))
     if gtf_canon is not None and len(gtf_canon) > 0:
         # Gene panel height scales with number of stack rows. Cap at
         # --gtf-max-rows (default 3). Overflow genes are dropped so the
@@ -888,7 +893,7 @@ def main():
             ANNO_FS = 7
             ax_w_in = fig.get_figwidth() * 0.88          # left 0.10, right 0.98
             data_per_in = region_w_anno / ax_w_in
-            char_in = 0.62 * ANNO_FS / 72.0              # bold sans, approx.
+            char_in = 0.74 * ANNO_FS / 72.0              # bold sans, generous
             tier_end = []                                # right edge per tier
             for i, (_, s2, e2, n2) in enumerate(anno_sorted):
                 ax.add_patch(plt.Rectangle((s2, 0.2), e2 - s2, 0.6,
@@ -897,7 +902,7 @@ def main():
                 cx = (s2 + e2) / 2
                 label = n2.replace("_", " ")
                 half = 0.5 * len(label) * char_in * data_per_in
-                pad = 0.01 * region_w_anno
+                pad = 0.012 * region_w_anno
                 # keep the text inside the axis
                 tx = min(max(cx, start + half), end - half)
                 tier = None
@@ -910,12 +915,12 @@ def main():
                     tier_end.append(0.0)
                 tier_end[tier] = tx + half
                 ax.annotate(label, xy=(cx, 0.8),
-                             xytext=(tx, 1.1 + 0.55 * tier),
+                             xytext=(tx, 1.1 + 1.0 * tier),
                              ha="center", va="bottom", fontsize=ANNO_FS,
                              fontweight="bold",
                              arrowprops=dict(arrowstyle="-",
                                               color="navy", linewidth=0.5))
-            ax.set_ylim(0, max(2.6, 1.1 + 0.55 * len(tier_end) + 0.35))
+            ax.set_ylim(0, max(2.6, 1.1 + 1.0 * len(tier_end) + 0.3))
             ax.set_yticks([])
             ax.set_ylabel("Regions", fontsize=8, rotation=0,
                             ha="right", va="center")

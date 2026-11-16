@@ -34,7 +34,8 @@ def _base(path):
 
 def score_provenance_signature(normalize_tracks, normalize_method, score_method,
                                min_signal, categories_path, bins_bed_path,
-                               cohort_reference_path=None, prior_strength=0.0):
+                               cohort_reference_path=None, prior_strength=0.0,
+                               bin_size=200):
     """Return (digest, payload) for the scoring-determining settings.
 
     digest  -- sha256 hex of the canonical payload (written as the .sig first line)
@@ -58,6 +59,11 @@ def score_provenance_signature(normalize_tracks, normalize_method, score_method,
     # scored without it keeps its existing digest (no mass re-stamping).
     if prior_strength and float(prior_strength) > 0.0:
         fields.append("prior_strength=%s" % ("%.6g" % float(prior_strength)))
+    # Fixed-grid bin size (2026-11-13, K. E. Hayer with Claude). Added ONLY
+    # when it differs from the 200 bp default, so every existing tree keeps
+    # its digest.
+    if bin_size is not None and int(bin_size) != 200:
+        fields.append("bin_size=%d" % int(bin_size))
     payload = "\n".join(fields)
     digest = hashlib.sha256(payload.encode("ascii")).hexdigest()
     return digest, payload

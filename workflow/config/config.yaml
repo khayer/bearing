@@ -102,4 +102,11 @@ combined_agr_genes:    []
 #       --out-sheet workflow/config/samples.local.tsv --cache-dir resources/staged
 #   snakemake ... --config samples_sheet=workflow/config/samples.local.tsv
 prior_strength: 1
+
+# Fixed-grid bin size in bp (bigwig_to_qcat.py --bin-size). Unset / 200 = the
+# grid used in the paper. 200 bp suits focal features (CTCF sites, promoters,
+# enhancers); for broad marks such as H3K27me3 or H3K9me3 domains 1000 bp or
+# more is usually the better choice. Applied to blacklist detection, scoring
+# and the permutation null; not combined with adaptive_binning.
+# bin_size: 200
 outdir: "results_prior1_n100"

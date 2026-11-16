@@ -403,6 +403,9 @@ def main():
     ap.add_argument("--score-method", default=None, choices=["kl", "jsd"],
                     help="Pass through to bigwig_to_qcat.py --score-method during "
                          "perm scoring, so the null matches the observed scoring.")
+    ap.add_argument("--bin-size", type=int, default=None, metavar="BP",
+                    help="Pass through to bigwig_to_qcat.py --bin-size during perm "
+                         "scoring (must match observed scoring; default: scorer default).")
     ap.add_argument("--bins-bed", default=None, metavar="BED",
                     help="Pass through to bigwig_to_qcat.py --bins-bed during perm "
                          "scoring, so the null is scored on the SAME adaptive "
@@ -776,6 +779,8 @@ def main():
                     score_cmd += ["--score-method", args.score_method]
                 if args.prior_strength is not None:
                     score_cmd += ["--prior-strength", str(args.prior_strength)]
+                if args.bin_size is not None:
+                    score_cmd += ["--bin-size", str(args.bin_size)]
                 if args.bins_bed:
                     score_cmd += ["--bins-bed", args.bins_bed]
                 if args.no_extras:

@@ -272,6 +272,14 @@ rule bearing_sheet:
                      for s in BEARING_ROWS["sample"]]
         q.to_csv(output.qcat, sep="\t", index=False)
 
+# Fixed-grid bin size in bp (bigwig_to_qcat.py --bin-size; 2026-11-13). 200 /
+# unset = the default grid, identical commands and provenance digests. Applied
+# identically to blacklist detection, observed scoring and permutation scoring,
+# and checked by score_provenance. Not combined with adaptive_binning.
+BIN_SIZE_BP = int(config.get("bin_size", 200) or 200)
+if BIN_SIZE_BP < 1:
+    raise ValueError("config bin_size must be a positive integer, got %r" % BIN_SIZE_BP)
+BIN_SIZE_FLAG = ("--bin-size %d" % BIN_SIZE_BP) if BIN_SIZE_BP != 200 else ""
 
 # ---- Phase 0: blacklist ---------------------------------------------------
 rule detect_blacklist:
@@ -283,7 +291,8 @@ rule detect_blacklist:
         "python {BIN}/bigwig_to_qcat.py --sheet {input.sheet} --categories {CATS} "
         "--chrom-sizes {CS} "
         "--out {OUT}/blacklist/placeholder.qcat.bgz --detect-unmappable "
-        "--unmappable-zero-frac 0.90 --unmappable-out {output} --jobs {threads}"
+        "--unmappable-zero-frac 0.90 --unmappable-out {output} --jobs {threads} "
+        + BIN_SIZE_FLAG
 
 rule merge_blacklist:
     input: detected=out("blacklist", "detected_blacklist.bed")
@@ -321,6 +330,16 @@ SCORE_METHOD = config.get("score_method", "kl")
 # observed scoring AND permutation scoring, and checked by score_provenance.
 PRIOR_STRENGTH = float(config.get("prior_strength", 0) or 0)
 PRIOR_FLAG = ("--prior-strength %s" % PRIOR_STRENGTH) if PRIOR_STRENGTH > 0 else ""
+# Fixed-grid bin size in bp (bigwig_to_qcat.py --bin-size; 2026-11-13). 200 /
+# unset = the default grid, identical commands and provenance digests. Applied
+# identically to blacklist detection, observed scoring and permutation scoring,
+# and checked by score_provenance. Not combined with adaptive_binning. Paper-
+# specific helpers (edgeR bin BED, rebin_qcat.py, some dev/ scripts) still
+# assume 200 bp.
+BIN_SIZE_BP = int(config.get("bin_size", 200) or 200)
+if BIN_SIZE_BP < 1:
+    raise ValueError("config bin_size must be a positive integer, got %r" % BIN_SIZE_BP)
+BIN_SIZE_FLAG = ("--bin-size %d" % BIN_SIZE_BP) if BIN_SIZE_BP != 200 else ""
 # Differential test statistic (bearing_pvalue.py --diff-stat). "sum" (the
 # original, default) tests |sum over tracks of the per-track differential|,
 # which cancels when one track rises and another falls; "l1" tests the sum of
@@ -345,7 +364,9 @@ ADAPTIVE_SEG        = out("adaptive_segmentation.bed")
 ADAPTIVE_FINE_BP    = config.get("adaptive_fine_bp", 50)
 ADAPTIVE_MIN_SIGNAL = config.get("adaptive_min_signal", 0.1)
 ADAPTIVE_TARGET     = config.get("adaptive_target_bins", 2000000)
-_BINS_BED_FLAG      = ("--bins-bed %s" % ADAPTIVE_SEG) if ADAPTIVE else ""
+_BINS_BED_FLAG      = ("--bins-bed %s" % ADAPTIVE_SEG) if ADAPTIVE else BIN_SIZE_FLAG
+if ADAPTIVE and BIN_SIZE_BP != 200:
+    raise ValueError("config: bin_size and adaptive_binning are mutually exclusive")
 _SEG_INPUT          = (ADAPTIVE_SEG if ADAPTIVE else [])
 
 # Build the genome-wide consensus equal-coverage grid (main chromosomes only).
@@ -429,8 +450,8 @@ rule score_provenance:
         "python {BIN}/assert_score_provenance.py --outdir {OUT} "
         "--samples {params.samples} --norm-flags '{params.norm}' "
         "--score-method {params.smeth} --min-signal {params.minsig} "
-        "--prior-strength %s "
-        "--categories {params.cats} --bins-bed '{params.binsbed}'" % PRIOR_STRENGTH
+        "--prior-strength %s --bin-size %d "
+        "--categories {params.cats} --bins-bed '{params.binsbed}'" % (PRIOR_STRENGTH, BIN_SIZE_BP)
 
 # One-time TRUSTED backfill for trees scored before this guard existed. Writes the
 # expected signature to each .sig WITHOUT re-scoring. Run manually, and ONLY on a
@@ -445,8 +466,8 @@ rule stamp_provenance:
         "python {BIN}/assert_score_provenance.py --stamp --outdir {OUT} "
         "--samples {params.samples} --norm-flags '{params.norm}' "
         "--score-method {params.smeth} --min-signal {params.minsig} "
-        "--prior-strength %s "
-        "--categories {params.cats} --bins-bed '{params.binsbed}'" % PRIOR_STRENGTH
+        "--prior-strength %s --bin-size %d "
+        "--categories {params.cats} --bins-bed '{params.binsbed}'" % (PRIOR_STRENGTH, BIN_SIZE_BP)
 
 
 # ---- Phase 2: compare (all conditions, region set) ------------------------
