@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # ----------------------------------------------------------------------
 # File     : make_v1p_figure.py
-# Version  : 1.0.1 (1.0.1: pval_adj_bh recognised as the q column)
+# Version  : 1.0.2 (1.0.1: pval_adj_bh recognised as the q column; 1.0.2: lists the
+#            null windows >= the focus region, panel D x label)
 # Date     : 2026-11-29
 # Authors  : Katharina E. Hayer (katharinaehayer@gmail.com) and Claude
 #            (Anthropic), co-created
@@ -199,13 +200,14 @@ def main():
     w = fhi - flo
     obs = wsum(flo, fhi)
     dist = mid_dist(flo, fhi)
-    null, band = [], []
+    null, band, wins = [], [], []
     for s in range(rlo + (flo - rlo) % w, rhi - w + 1, w):
         e = s + w
         if any(not (e <= x1 or s >= x2) for _n, x1, x2 in rregs):
             continue
         x = wsum(s, e)
         null.append(x)
+        wins.append((s, e, x, mid_dist(s, e)))
         if abs(mid_dist(s, e) - dist) <= a.band * max(dist, 1):
             band.append(x)
     null, band = np.array(null), np.array(band)
@@ -217,6 +219,11 @@ def main():
     log("cis-null windows >= obs (all)", k_all)
     log("cis-null emp p %s-higher (all)" % a.label_a, "%.3g" % p_all)
     log("cis-null null mean", "%.4g" % null.mean())
+    for s_, e_, x_, dd in sorted(wins, key=lambda t: -t[2]):
+        if x_ < obs:
+            break
+        log("cis-null window >= obs", "%s:%d-%d sum %.4g dist_to_vp %d kb%s"
+            % (rchrom, s_, e_, x_, dd // 1000, " (in band)" if abs(dd - dist) <= a.band * max(dist, 1) else ""))
     log("cis-null windows (band)", len(band))
     log("cis-null windows >= obs (band)", k_band)
     log("cis-null emp p %s-higher (band)" % a.label_a, "%.3g" % p_band)
@@ -290,7 +297,7 @@ def main():
     axD.text(obs, axD.get_ylim()[1] * 0.92, " %s\n p=%.3g\n band p=%.3g" % (fname, p_all, p_band),
              color=cb, fontsize=5.5, ha="right" if obs > np.median(bins) else "left", va="top")
     axD.set_yscale("log")
-    axD.set_xlabel("window sum of %s contact differential" % a.label_a, fontsize=6.5)
+    axD.set_xlabel("window sum of 4C differential (%s - %s)" % (a.label_a, a.label_b), fontsize=6.5)
     axD.set_ylabel("windows", fontsize=6.5)
     axD.legend(fontsize=5.5, frameon=False, loc="center right")
     axD.tick_params(labelsize=6)
