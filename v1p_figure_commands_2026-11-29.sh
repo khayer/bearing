@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ----------------------------------------------------------------------
 # File     : v1p_figure_commands_2026-11-29.sh
-# Version  : 1.0.0
+# Version  : 1.0.1 (1.0.1: bigwig paths split at commas; p/q columns named)
 # Date     : 2026-11-29
 # Authors  : Katharina E. Hayer (katharinaehayer@gmail.com) and Claude
 #            (Anthropic), co-created
@@ -34,11 +34,14 @@ FIG="$OUT/figs_v1p"
 
 [ -d "$OUT" ] || { echo "ERROR: $OUT not found - run from the repo root"; exit 1; }
 CATS="$(ls "$OUT"/DN_rep1_cats.json 2>/dev/null || ls "$OUT"/*cats*.json 2>/dev/null | head -1)"
-BWA="$(grep -o '[^[:space:]]*DNAr_bs_10000_RC_OE4C\.bw' "$SHEET" | sort -u | head -1)"
-BWB="$(grep -o '[^[:space:]]*Arima_V1PRO_Rag1KO_bs_10000_RC_OE4C\.bw' "$SHEET" | sort -u | head -1)"
+BWA="$(grep -o '[^[:space:],]*DNAr_bs_10000_RC_OE4C\.bw' "$SHEET" | sort -u | head -1)"
+BWB="$(grep -o '[^[:space:],]*Arima_V1PRO_Rag1KO_bs_10000_RC_OE4C\.bw' "$SHEET" | sort -u | head -1)"
 # sheet paths may be relative to workflow/
 for v in BWA BWB; do
-  p="${!v}"; [ -n "$p" ] && [ ! -e "$p" ] && [ -e "$REPO/workflow/$p" ] && printf -v "$v" '%s' "$REPO/workflow/$p"
+  p="${!v}"
+  if [ -n "$p" ] && [ ! -e "$p" ] && [ -e "$REPO/workflow/$p" ]; then p="$REPO/workflow/$p"; fi
+  [ -n "$p" ] && [ -e "$p" ] && p="$(readlink -f "$p")"
+  printf -v "$v" '%s' "$p"
 done
 
 echo "== inputs"
@@ -50,6 +53,8 @@ head -1 "$STATS" | tr '\t' '\n' | cat -n
 echo "== categories"; cat "$CATS"; echo
 echo "== test regions"; cat "$REG"
 python -c "import pyBigWig, pysam, matplotlib, pandas; print('python modules ok')"
+echo "== direction values in the stats table (first 200k rows)"
+head -200000 "$STATS" | cut -f11 | sort | uniq -c
 
 [ "$MODE" = "run" ] || { echo; echo "check only - paste this log, then run with 'run'"; exit 0; }
 
@@ -57,6 +62,7 @@ mkdir -p "$FIG"
 python "$PY" --stats "$STATS" --diff-qcat "$QCAT" --cat 7 --categories "$CATS" \
   --bw-a "$BWA" --bw-b "$BWB" --regions "$REG" --focus Trbv1 \
   --zoom chr6:40700000-41700000 --reach chr6:35000000-48000000 --viewpoint 41530000 \
+  --p-col pval --q-col pval_adj_bh --dir-col direction \
   --label-a DN --label-b V1P --out "$FIG/FigV1P_DN_vs_V1P_v1" || echo "  FIGURE FAILED"
 echo "== cis-null table from the readout run (for comparison)"
 cat "$OUT/table_sources/regional_4c_cis_null_tcrb_DN_vs_V1P.tsv" 2>/dev/null || echo "  (not found)"

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ----------------------------------------------------------------------
 # File     : make_v1p_figure.py
-# Version  : 1.0.0
+# Version  : 1.0.1 (1.0.1: pval_adj_bh recognised as the q column)
 # Date     : 2026-11-29
 # Authors  : Katharina E. Hayer (katharinaehayer@gmail.com) and Claude
 #            (Anthropic), co-created
@@ -143,7 +143,7 @@ def main():
     cols = list(st.columns)
     c_chr, c_start = cols[0], cols[1]
     c_p = pick(cols, a.p_col, {"p", "pvalue", "p_value", "pval", "emp_p", "perm_p"}, ["pval", "p_value"], "p")
-    c_q = pick(cols, a.q_col, {"q", "qvalue", "q_value", "qval", "padj", "fdr"}, ["qval", "q_value", "padj"], "q")
+    c_q = pick(cols, a.q_col, {"q", "qvalue", "q_value", "qval", "padj", "fdr", "pval_adj_bh"}, ["qval", "q_value", "padj"], "q")
     c_dir = pick(cols, a.dir_col, {"direction", "dir"}, ["direction"], "dir")
     kl_cols = sorted([c for c in cols if re.fullmatch(r"kl_\d+", c)], key=lambda c: int(c[3:]))
     print("stats columns used: chrom=%s start=%s p=%s q=%s dir=%s kl=%s"
