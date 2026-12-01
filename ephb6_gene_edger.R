@@ -1,14 +1,23 @@
 #!/usr/bin/env Rscript
 # ----------------------------------------------------------------------
 # File     : ephb6_gene_edger.R
-# Version  : 1.0.0
+# Version  : 1.1.0
 # Date     : 2026-12-01
 # Authors  : Katharina E. Hayer (katharinaehayer@gmail.com) and Claude
 #            (Anthropic), co-created
 # ----------------------------------------------------------------------
-# Gene-level edgeR (quasi-likelihood) of EbKO, C3KO and DP against DN from the
-# pipeline's gene count table, to put a proper test behind "Ephb6 is lower in
-# EbKO DN thymocytes" and to show the same gene in C3KO and DP for scale.
+# Gene-level edgeR (quasi-likelihood) against DN from the pipeline's gene count
+# table, to put a proper test behind "Ephb6 is lower in EbKO DN thymocytes" and
+# to show the same gene in the CBE alleles and the other cell types.
+#
+# v1.1.0: more groups and several models.
+#   dn_alleles    DN, EbKO, 5PCKO, C1KO, C3KO, 513TKO, C3Inv  (all DN-stage;
+#                 the specificity test: Ephb6 should move in C3KO and 513TKO
+#                 and not in C1KO or 5PCKO)
+#   four_groups   DN, EbKO, C3KO, DP   (the v1.0.0 model, kept for continuity)
+#   cell_types    DN, DP, ProB, 3T3
+#   pair_DN_EbKO  DN, EbKO
+# A model uses the groups it can find and is skipped if fewer than two remain.
 #
 # logFC here is log2(group / DN): NEGATIVE means lower than DN.  (The bin-level
 # validation tables use the opposite sign, positive = DN-higher.)
@@ -34,9 +43,19 @@ gtf <- if (length(args) >= 2) args[2] else ""
 out_prefix <- if (length(args) >= 3) args[3] else "ephb6_gene_edger"
 
 GROUPS <- list(DN = c("R1_3", "R1_4"), EbKO = c("EbKO_1", "EbKO_2"),
-               C3KO = c("CBE3_1", "CBE3_2"), DP = c("DP_3", "DP_4"))
+               "5PCKO" = c("S5PC_1", "S5PC_2"), C1KO = c("CBE1_1", "CBE1_2"),
+               C3KO = c("CBE3_1", "CBE3_2"), "513TKO" = c("S513TKO_1", "S513TKO_2"),
+               C3Inv = c("CBE3Inv_1", "CBE3Inv_2"), DP = c("DP_3", "DP_4"),
+               ProB = c("ProB_2", "ProB_3"), "3T3" = c("S3T3_1", "S3T3_2"))
+MODELS <- list(dn_alleles = c("DN", "EbKO", "5PCKO", "C1KO", "C3KO", "513TKO", "C3Inv"),
+               four_groups = c("DN", "EbKO", "C3KO", "DP"),
+               cell_types = c("DN", "DP", "ProB", "3T3"),
+               pair_DN_EbKO = c("DN", "EbKO"))
 GENES <- c("Ephb6", "Trpv6", "Prss2", "Trbv31", "Usp18", "Ifi44", "Oasl2", "Isg15", "Irf7",
            "Actb", "Gapdh", "Cd4", "Cd8a")
+# also print every locus feature of the lab GTF that is in the table
+LOCUS_PAT <- "^(Trbv31|Trbd|Trbc|Gm27549)"
+SUMMARY <- list()
 ENS <- c(Ephb6 = "ENSMUSG00000029869", Trpv6 = "ENSMUSG00000029868", Trbv31 = "ENSMUSG00000076499")
 
 say <- function(...) cat(sprintf(...), "\n", sep = "")
@@ -147,6 +166,11 @@ if (!("DN" %in% names(found)) || length(found) < 2)
 for (g in names(found)) say("%-5s %s", g, paste(found[[g]], collapse = ", "))
 
 run <- function(groups, tag) {
+  groups <- groups[groups %in% names(found)]
+  if (!("DN" %in% groups) || length(groups) < 2) {
+    say("\nmodel %s skipped: needs DN and at least one other group", tag)
+    return(invisible(NULL))
+  }
   cols <- unlist(found[groups], use.names = FALSE)
   grp <- factor(rep(groups, lengths(found[groups])), levels = groups)
   y <- DGEList(counts = round(m[, cols, drop = FALSE]), group = grp)
@@ -168,7 +192,14 @@ run <- function(groups, tag) {
     tt$rank <- seq_len(nrow(tt))
     say("\n--- %s vs DN, logFC = log2(%s / DN): %d genes at FDR < 0.05 (%d higher, %d lower in %s)",
         g, g, sum(tt$FDR < 0.05), sum(tt$FDR < 0.05 & tt$logFC > 0), sum(tt$FDR < 0.05 & tt$logFC < 0), g)
-    sel <- tt[rownames(tt) %in% GENES, c("logFC", "logCPM", "PValue", "FDR", "rank")]
+    if ("Ephb6" %in% rownames(tt))
+      SUMMARY[[length(SUMMARY) + 1]] <<- data.frame(
+        model = tag, contrast = paste(g, "vs DN"), fold = round(2^tt["Ephb6", "logFC"], 2),
+        PValue = signif(tt["Ephb6", "PValue"], 3), FDR = signif(tt["Ephb6", "FDR"], 3),
+        rank = tt["Ephb6", "rank"], tested = nrow(tt), n_FDR05 = sum(tt$FDR < 0.05),
+        stringsAsFactors = FALSE)
+    sel <- tt[rownames(tt) %in% GENES | grepl(LOCUS_PAT, rownames(tt)),
+              c("logFC", "logCPM", "PValue", "FDR", "rank")]
     sel <- sel[order(match(rownames(sel), GENES)), ]
     sel$fold <- round(2^sel$logFC, 2)
     print(format(sel, digits = 3))
@@ -176,6 +207,9 @@ run <- function(groups, tag) {
   }
 }
 
-run(names(found), "all_groups")
-if ("EbKO" %in% names(found)) run(c("DN", "EbKO"), "pair_DN_EbKO")
+for (tag in names(MODELS)) run(MODELS[[tag]], tag)
+if (length(SUMMARY)) {
+  say("\n================ Ephb6 in every contrast (fold = group / DN)")
+  print(do.call(rbind, SUMMARY), row.names = FALSE)
+}
 say("\nwrote %s_*.csv", out_prefix)
