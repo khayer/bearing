@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ----------------------------------------------------------------------
 # File     : novelty_numbers.py
-# Version  : 1.0.0
+# Version  : 1.1.0
 # Date     : 2026-12-01
 # Authors  : Katharina E. Hayer (katharinaehayer@gmail.com) and Claude
 #            (Anthropic), co-created
@@ -77,7 +77,33 @@ ap.add_argument('--tsv-dir', default=None)
 ap.add_argument('--extra-bw', action='append', default=[],
                 help='LABEL=path : an extra BigWig reported in S2 and S3 (repeatable)')
 ap.add_argument('--skip', default='', help='comma list of sections to skip, e.g. S6,S7')
+ap.add_argument('--config', default='config/config.yaml',
+                help='workflow config; its data_dir is what the sheet\'s relative paths resolve against')
+ap.add_argument('--data-dir', default=None,
+                help='overrides data_dir from --config (default: data_dir from the config, else the cwd)')
 a = ap.parse_args()
+
+# v1.1.0: the sample sheet's relative paths (../bigwigs, ../hic_files, ../comp)
+# resolve against data_dir from the workflow config, exactly as the Snakefile
+# does, and not against the directory the script is run from.
+DATA_DIR = a.data_dir
+if not DATA_DIR and os.path.exists(a.config):
+    for _line in open(a.config):
+        _m = re.match(r'\s*data_dir\s*:\s*["\']?([^"\'#\n]+)', _line)
+        if _m:
+            DATA_DIR = _m.group(1).strip()
+            break
+DATA_DIR = os.path.abspath(DATA_DIR or os.getcwd())
+
+
+def rp(path):
+    """Resolve a sample-sheet path against DATA_DIR unless it is absolute."""
+    path = (path or '').strip()
+    if not path or os.path.isabs(path):
+        return path
+    return os.path.normpath(os.path.join(DATA_DIR, path))
+
+
 SKIP = set(x.strip().upper() for x in a.skip.split(',') if x.strip())
 TABLES = {}
 
@@ -111,14 +137,15 @@ with open(a.sheet) as fh:
             cols = f
             continue
         row = dict(zip(cols, f + [''] * (len(cols) - len(f))))
-        bws = [x for x in row.get('bw', '').split(',') if x.strip()]
+        bws = [rp(x) for x in row.get('bw', '').split(',') if x.strip()]
         if row.get('sample') and len(bws) == len(TRACKS):
             samples.append((row['sample'], row.get('condition', ''), bws))
         cond = row.get('condition', '')
         cool = row.get('cool', '')
         if cond and cool.endswith('.cool') and '{res}' in cool and cond not in hic:
-            hic[cond] = dict(cool=cool, insul=row.get('insul', ''), pca1=row.get('pca1', ''))
+            hic[cond] = dict(cool=rp(cool), insul=rp(row.get('insul', '')), pca1=rp(row.get('pca1', '')))
 print('sample sheet : %s' % a.sheet)
+print('data_dir     : %s' % DATA_DIR)
 print('BEARING samples: %s' % ', '.join(s[0] for s in samples))
 print('Hi-C conditions: %s' % ', '.join(hic))
 
