@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 # ----------------------------------------------------------------------
 # File     : dev/rna_dominance_diagnostic.py
-# Version  : 1.5.0
-# Date     : 2026-12-09 (1.5.0: variants indep and xs_match_indep = each
+# Version  : 1.6.0
+# Date     : 2026-12-09 (1.6.0: --swap-null = replicate label-swap null
+#            with strata for the bin statistic l1 of every variant
+#            (and l1 without cohesin), BH calls, region enrichment;
+#            off by default, everything else unchanged.
+#            1.5.0: variants indep and xs_match_indep = each
 #            track scored against its OWN background, no composition across
 #            tracks (test of option F3, claude/scoring_options_2026-12-09.md);
 #            existing variants unchanged.
@@ -119,7 +123,36 @@ post-normalisation signal), the differential is mean(A reps) - mean(B reps)
 per track (compare_qcat), the bin statistic is l1 = sum_i |d_i| and bins
 with l1 >= --floor are "tested", as in bearing_pvalue --diff-stat l1.
 
-What this is NOT: no permutation null, no p-values. The "strongest" bins are
+REPLICATE LABEL-SWAP NULL (1.6.0, --swap-null; needs exactly two replicates
+per condition). The same construction as dev/replicate_swap_null.py 1.0.2,
+applied to the scores of each variant in memory:
+    observed  d  = (A1 + A2)/2 - (B1 + B2)/2
+    swap1        = (A1 + B1)/2 - (A2 + B2)/2
+    swap2        = (A1 + B2)/2 - (A2 + B1)/2      (per bin and track)
+The A-vs-B effect cancels exactly in both swaps and each has the noise
+variance of d, so their l1 values, pooled over bins, are an empirical null
+for the observed l1 that contains the real replicate disagreement. Noise
+grows with signal, so the null is pooled within --swap-strata quantile
+strata of c(b) = mean over the four samples of the summed score, which does
+not change under relabeling. Tested bins: c(b) > 0 (at least one sample
+scores the bin) - no l1 floor, so the test set does not depend on the score
+scale of the variant. p = (1 + #null >= observed) / (1 + #null) within the
+stratum; BH over the tested bins (--fdr). Two statistics per variant: l1
+over all tracks, and l1_nocoh over all tracks except cohesin (with its own
+covariate). Under the indep variants leaving a track out does not change
+the scores of the others; under production the other tracks' scores still
+carry cohesin through the composition. A library / batch difference that
+is confounded with the condition is NOT removed by this null (both
+replicates of a condition share it); the batch line reports the spread of
+swap1 against swap2 (a replicate-batch effect makes swap1 wider).
+Written to PREFIX.swapnull.tsv and the summary: tested bins, BH calls,
+fraction p < 0.05, lead tracks of the calls, calls per chromosome, and per
+--check-regions region the tested and called bins with the enrichment over
+the chromosome-wide call rate, and the same for nominal p < 0.05 (for
+contrasts in which the two relabelings leave too little resolution for BH
+calls).
+
+What this is NOT (without --swap-null): no permutation null, no p-values. The "strongest" bins are
 the top --top-fracs of the tested bins by l1, a proxy for what a test would
 call. Q (the background composition) is computed from the chromosomes read
 (--chroms), not genome-wide; use more chromosomes for a closer match.
@@ -211,7 +244,7 @@ sys.path.insert(0, REPO)
 
 import bigwig_to_qcat as b2q  # noqa: E402  production scorer
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 VARIANTS = ("production", "merge_strands", "nzq", "merge_strands_nzq",
             "log1p_rna", "asinh_auto", "xs_nzq", "xs_match", "xs_match_nzq",
             "indep", "xs_match_indep")
@@ -719,6 +752,87 @@ def region_check(d, l1, tested, order, top_sets, regions, chroms, chrom_of,
 
 
 # ---------------------------------------------------------------------------
+# 1.6.0: replicate label-swap null
+# ---------------------------------------------------------------------------
+
+def bh_adjust(p):
+    """Benjamini-Hochberg adjusted p-values (input order)."""
+    n = p.size
+    if n == 0:
+        return p.copy()
+    order = np.argsort(p, kind="stable")
+    adj = p[order] * n / np.arange(1, n + 1)
+    adj = np.minimum.accumulate(adj[::-1])[::-1]
+    out = np.empty(n, dtype=np.float64)
+    out[order] = np.minimum(adj, 1.0)
+    return out
+
+
+def swap_null_test(A1, A2, B1, B2, cols, n_strata):
+    """Stratified replicate label-swap null for l1 over the tracks `cols`.
+    Returns dict: tested (bin indices), p, q (BH), d (bins x len(cols)),
+    obs / swap1 / swap2 l1 of the tested bins."""
+    A1, A2, B1, B2 = [m[:, cols].astype(np.float64) for m in (A1, A2, B1, B2)]
+    d = (A1 + A2) / 2.0 - (B1 + B2) / 2.0
+    obs = np.abs(d).sum(axis=1)
+    n1 = np.abs((A1 + B1) / 2.0 - (A2 + B2) / 2.0).sum(axis=1)
+    n2 = np.abs((A1 + B2) / 2.0 - (A2 + B1) / 2.0).sum(axis=1)
+    cov = (A1 + A2 + B1 + B2).sum(axis=1) / 4.0
+    tested = np.where(cov > 0)[0]
+    p = np.ones(tested.size, dtype=np.float64)
+    if tested.size:
+        c = cov[tested]
+        k = max(1, int(n_strata))
+        edges = np.unique(np.quantile(c, np.linspace(0, 1, k + 1)[1:-1])) if k > 1 else np.array([])
+        stratum = np.searchsorted(edges, c, side="right")
+        for sidx in np.unique(stratum):
+            m = stratum == sidx
+            idx = tested[m]
+            null = np.sort(np.concatenate([n1[idx], n2[idx]]))
+            ge = null.size - np.searchsorted(null, obs[idx] - 1e-12, side="left")
+            p[m] = (1.0 + ge) / (1.0 + null.size)
+    return dict(tested=tested, p=p, q=bh_adjust(p), d=d, obs=obs[tested],
+                swap1=n1[tested], swap2=n2[tested])
+
+
+def swap_null_rows(res, fdr, names_cols, regions, chroms, chrom_of, start_of, end_of):
+    """Summary rows (dicts with a 'kind' key) for one swap-null result."""
+    tested, p, q, d = res["tested"], res["p"], res["q"], res["d"]
+    sig = q <= fdr
+    rows = [dict(kind="all", name="all", tested=int(tested.size), calls=int(sig.sum()),
+                 frac_p05=float((p < 0.05).mean()) if tested.size else float("nan"),
+                 min_q=float(q.min()) if tested.size else float("nan"),
+                 swap1_q99=float(np.quantile(res["swap1"], 0.99)) if tested.size else float("nan"),
+                 swap2_q99=float(np.quantile(res["swap2"], 0.99)) if tested.size else float("nan"),
+                 obs_q99=float(np.quantile(res["obs"], 0.99)) if tested.size else float("nan"))]
+    lead = np.argmax(np.abs(d[tested[sig]]), axis=1) if sig.any() else np.array([], dtype=int)
+    for j, nm in enumerate(names_cols):
+        rows.append(dict(kind="lead", name=nm, calls=int((lead == j).sum())))
+    rate, rate05 = {}, {}
+    nom = p < 0.05
+    for ci, chrom in enumerate(chroms):
+        m = chrom_of[tested] == ci
+        rate[ci] = (float(sig[m].mean()) if m.any() else float("nan"))
+        rate05[ci] = (float(nom[m].mean()) if m.any() else float("nan"))
+        rows.append(dict(kind="chrom", name=chrom, tested=int(m.sum()), calls=int(sig[m].sum()),
+                         rate=rate[ci], n_p05=int(nom[m].sum()), rate_p05=rate05[ci]))
+    for name, chrom, a, b in regions:
+        if chrom not in chroms:
+            continue
+        ci = chroms.index(chrom)
+        m = (chrom_of[tested] == ci) & (end_of[tested] > a) & (start_of[tested] < b)
+        nt, ns = int(m.sum()), int(sig[m].sum())
+        share = (ns / nt) if nt else float("nan")
+        enr = (share / rate[ci]) if (nt and rate[ci] and rate[ci] > 0) else float("nan")
+        n5 = int(nom[m].sum())
+        share5 = (n5 / nt) if nt else float("nan")
+        enr5 = (share5 / rate05[ci]) if (nt and rate05[ci] and rate05[ci] > 0) else float("nan")
+        rows.append(dict(kind="region", name=name, tested=nt, calls=ns, rate=share,
+                         enrichment=enr, n_p05=n5, rate_p05=share5, enrichment_p05=enr5))
+    return rows
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -752,6 +866,12 @@ def build_parser():
     ap.add_argument("--out", required=True, help="output prefix")
     ap.add_argument("--no-swap-test", action="store_true",
                     help="skip the track-swap test (PREFIX.swap.tsv)")
+    ap.add_argument("--swap-null", action="store_true",
+                    help="(1.6.0) replicate label-swap null with strata for l1 and "
+                         "l1 without cohesin, per variant (PREFIX.swapnull.tsv); "
+                         "needs exactly two replicates per condition")
+    ap.add_argument("--swap-strata", type=int, default=10)
+    ap.add_argument("--fdr", type=float, default=0.05)
     ap.add_argument("--tail-only", action="store_true",
                     help="(1.2.0) write only the raw-signal tail statistics "
                          "(PREFIX.tail_stats.tsv + summary); no scoring")
@@ -830,7 +950,9 @@ def main(argv=None):
     end_of = np.concatenate(end_of)
 
     rows, qrows, rrows, text = [], [], [], []
-    drows, crows, srows = [], [], []
+    drows, crows, srows, nrows = [], [], [], []
+    if args.swap_null and not (len(sheet[args.cond_a]) == 2 and len(sheet[args.cond_b]) == 2):
+        sys.exit("ERROR: --swap-null needs exactly two replicates per condition")
     xs_all = cross_sample_nzq(data) if "xs_nzq" in variants else None
     xs_match_all = (cross_sample_nzq(data, match_sparsity=True)
                     if any(v in ("xs_match", "xs_match_nzq", "xs_match_indep")
@@ -943,6 +1065,40 @@ def main(argv=None):
                             "%s %.2f/%.2f,%.2f" % (r["track"], r["spearman_any"],
                                                    r["spearman_both"], r["top1_overlap"])
                             for r in pc)))
+        # 1.6.0: replicate label-swap null
+        if args.swap_null:
+            coh = [i for i, n in enumerate(vn) if "cohesin" in n.lower()]
+            stats = [("l1", list(range(nt)))]
+            if coh and nt - len(coh) >= 1:
+                stats.append(("l1_nocoh", [i for i in range(nt) if i not in coh]))
+            for sname, cols in stats:
+                res = swap_null_test(sc[args.cond_a][0], sc[args.cond_a][1],
+                                     sc[args.cond_b][0], sc[args.cond_b][1], cols,
+                                     args.swap_strata)
+                nr = swap_null_rows(res, args.fdr, [vn[i] for i in cols], regions, chroms,
+                                    chrom_of, start_of, end_of)
+                for r in nr:
+                    nrows.append(dict(variant=variant, stat=sname, **r))
+                a0 = nr[0]
+                text.append("  swap null %-8s tested %d  BH calls (FDR %g) %d  frac p<0.05 %.3f  "
+                            "q99 of l1: observed %.3g  swap1 %.3g  swap2 %.3g"
+                            % (sname, a0["tested"], args.fdr, a0["calls"], a0["frac_p05"],
+                               a0["obs_q99"], a0["swap1_q99"], a0["swap2_q99"]))
+                text.append("    lead of the calls: " + "  ".join(
+                    "%s %d" % (r["name"], r["calls"]) for r in nr if r["kind"] == "lead"))
+                text.append("    per chromosome: " + "  ".join(
+                    "%s %d of %d (%.2f%%; p<0.05 %.2f%%)"
+                    % (r["name"], r["calls"], r["tested"], 100 * r["rate"], 100 * r["rate_p05"])
+                    for r in nr if r["kind"] == "chrom"))
+                for r in nr:
+                    if r["kind"] == "region":
+                        text.append("    region %-14s tested %-6d calls %-5d (%.2f%%)  enrichment %.1f"
+                                    "   p<0.05 %-5d (%.2f%%)  enrichment %.1f"
+                                    % (r["name"], r["tested"], r["calls"],
+                                       100 * r["rate"] if r["tested"] else float("nan"),
+                                       r["enrichment"], r["n_p05"],
+                                       100 * r["rate_p05"] if r["tested"] else float("nan"),
+                                       r["enrichment_p05"]))
         # 1.4.0: track-swap test (replicate 1 with one track from replicate 2)
         if not args.no_swap_test:
             for cond in (args.cond_a, args.cond_b):
@@ -965,6 +1121,8 @@ def main(argv=None):
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)) or ".", exist_ok=True)
     _write_tsv(args.out + ".swap.tsv", srows)
+    if args.swap_null:
+        _write_tsv(args.out + ".swapnull.tsv", nrows)
     _write_tsv(args.out + ".direction.tsv", drows)
     _write_tsv(args.out + ".replicates.tsv", crows)
     _write_tsv(args.out + ".lead_tracks.tsv", rows)
