@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 # ----------------------------------------------------------------------
 # File     : dev/rna_dominance_diagnostic.py
-# Version  : 1.3.0
-# Date     : 2026-12-08 (1.3.0: variants xs_nzq, xs_match and xs_match_nzq =
+# Version  : 1.4.0
+# Date     : 2026-12-08 (1.4.0: track-swap test, PREFIX.swap.tsv: how much
+#            does replicate noise in ONE input track move the score of
+#            every track? Scoring unchanged.
+#            1.3.0: variants xs_nzq, xs_match and xs_match_nzq =
 #            per-track quantile normalisation ACROSS samples, to remove
 #            library-wide differences in one track; per-track direction balance of the
 #            differential, PREFIX.direction.tsv; replicate concordance of
@@ -124,6 +127,26 @@ OUTPUT (--out PREFIX)
                           bin counts, and the Jaccard overlap of the two
                           top-1% score sets. "between" rows give the same for
                           one replicate of A against one of B.
+  PREFIX.swap.tsv         (1.4.0; skip with --no-swap-test) track-swap test,
+                          per variant and condition with two replicates:
+                          replicate 1 is rescored with ONE track taken from
+                          replicate 2 (the five others stay replicate 1's)
+                          and compared with the unchanged replicate 1. One
+                          row per swapped track x scored track: Pearson and
+                          Spearman over bins where either score is > 0, and
+                          the Jaccard overlap of the two top-1% score sets.
+                          Reading: the score of track j depends on all
+                          tracks of the bin, so its agreement between two
+                          replicates cannot be judged against the raw
+                          agreement of track j alone. The row "swapped = j,
+                          scored = j" shows what track j's own replicate
+                          noise does to its score; the rows "swapped = i,
+                          scored = j" show how much noise in another track i
+                          moves it (1.00 = not at all). The replicate rows of
+                          PREFIX.replicates.tsv are the case "all tracks
+                          swapped". The swap is done on the signal the
+                          variant scores (after its normalisation), together
+                          with the matching column of the low-signal mask.
   PREFIX.background_q.tsv background composition Q per variant and sample
   PREFIX.summary.txt      human-readable
 
@@ -159,7 +182,7 @@ sys.path.insert(0, REPO)
 
 import bigwig_to_qcat as b2q  # noqa: E402  production scorer
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 VARIANTS = ("production", "merge_strands", "nzq", "merge_strands_nzq",
             "log1p_rna", "asinh_auto", "xs_nzq", "xs_match", "xs_match_nzq")
 XS_VARIANTS = ("xs_nzq", "xs_match", "xs_match_nzq")
@@ -418,10 +441,13 @@ def variant_matrix(raw, variant, ip, im, cof=None, xs=None):
     return x, pre
 
 
-def score_sample(sample_data, variant, ip, im, min_signal, alpha, cof=None, xs=None):
+def score_sample(sample_data, variant, ip, im, min_signal, alpha, cof=None, xs=None,
+                 keep=None):
     """KL scores (bins x tracks, chromosomes concatenated) and Q, with Q = the
     mean of P over all bins read, as production computes it genome-wide.
-    xs = {chrom: matrix} of this sample from cross_sample_nzq (xs_ variants)."""
+    xs = {chrom: matrix} of this sample from cross_sample_nzq (xs_ variants).
+    keep = dict that receives the scored signal X and the mask signal PRE
+    (bins x tracks, chromosomes concatenated), for the track-swap test."""
     mats, pres, Ps = [], [], []
     for chrom in sample_data:
         x, pre = variant_matrix(sample_data[chrom][1], variant, ip, im, cof,
@@ -435,7 +461,39 @@ def score_sample(sample_data, variant, ip, im, min_signal, alpha, cof=None, xs=N
     Q = P.mean(axis=0)
     s, _ = b2q.kl_scores_per_bin(P, Q, raw_signal_matrix=PRE, min_signal=min_signal,
                                  prior_strength=alpha, prior_source=X)
+    if keep is not None:
+        keep["X"], keep["PRE"] = X, PRE
     return s.astype(np.float32), Q
+
+
+def score_matrices(X, PRE, min_signal, alpha):
+    """Score a (bins x tracks) signal matrix exactly as score_sample does
+    after the variant's normalisation (1.4.0, for the track-swap test)."""
+    P = b2q.signals_to_prob(X)
+    Q = P.mean(axis=0)
+    s, _ = b2q.kl_scores_per_bin(P, Q, raw_signal_matrix=PRE, min_signal=min_signal,
+                                 prior_strength=alpha, prior_source=X)
+    return s.astype(np.float32)
+
+
+def swap_rows(base, donor, s_base, names, min_signal, alpha):
+    """Track-swap test for one replicate pair. base / donor = dicts with the
+    scored signal X and the mask signal PRE of two replicates. For each track
+    i, base is rescored with column i taken from donor and compared, per
+    scored track, with the unchanged base scores s_base."""
+    rows = []
+    for i, swapped in enumerate(names):
+        X = base["X"].copy()
+        PRE = base["PRE"].copy()
+        X[:, i] = donor["X"][:, i]
+        PRE[:, i] = donor["PRE"][:, i]
+        s_sw = score_matrices(X, PRE, min_signal, alpha)
+        for r in pair_concordance(s_base, s_sw, names):
+            rows.append(dict(swapped_track=swapped, scored_track=r["track"],
+                             n_any=r["n_any"], pearson_any=r["pearson_any"],
+                             spearman_any=r["spearman_any"],
+                             top1_overlap=r["top1_overlap"]))
+    return rows
 
 
 def variant_names(names, variant, ip, im):
@@ -617,6 +675,8 @@ def build_parser():
                     help="name=chr:start-end,... known regions to track across "
                          "variants (default: Tcrb DJ_RC, Vbeta cluster, Trbv1, Cd4)")
     ap.add_argument("--out", required=True, help="output prefix")
+    ap.add_argument("--no-swap-test", action="store_true",
+                    help="skip the track-swap test (PREFIX.swap.tsv)")
     ap.add_argument("--tail-only", action="store_true",
                     help="(1.2.0) write only the raw-signal tail statistics "
                          "(PREFIX.tail_stats.tsv + summary); no scoring")
@@ -695,7 +755,7 @@ def main(argv=None):
     end_of = np.concatenate(end_of)
 
     rows, qrows, rrows, text = [], [], [], []
-    drows, crows = [], []
+    drows, crows, srows = [], [], []
     xs_all = cross_sample_nzq(data) if "xs_nzq" in variants else None
     xs_match_all = (cross_sample_nzq(data, match_sparsity=True)
                     if any(v in ("xs_match", "xs_match_nzq") for v in variants) else None)
@@ -710,14 +770,17 @@ def main(argv=None):
         nt = len(vn)
         sc = {args.cond_a: [], args.cond_b: []}
         sc_names = {args.cond_a: [], args.cond_b: []}
+        sc_mats = {args.cond_a: [], args.cond_b: []}
         for sample, (cond, sd) in data.items():
+            kept = None if args.no_swap_test else {}
             s, Q = score_sample(sd, variant, ip, im, args.min_signal,
                                 args.prior_strength, cof,
                                 (xs_all[sample] if variant == "xs_nzq"
                                  else xs_match_all[sample] if variant in XS_VARIANTS
-                                 else None))
+                                 else None), keep=kept)
             sc[cond].append(s)
             sc_names[cond].append(sample)
+            sc_mats[cond].append(kept)
             qrows.append(dict(variant=variant, sample=sample, condition=cond,
                               **{vn[i]: float(Q[i]) for i in range(nt)}))
         d = np.mean(sc[args.cond_a], axis=0) - np.mean(sc[args.cond_b], axis=0)
@@ -797,9 +860,27 @@ def main(argv=None):
                             "%s %.2f/%.2f,%.2f" % (r["track"], r["spearman_any"],
                                                    r["spearman_both"], r["top1_overlap"])
                             for r in pc)))
+        # 1.4.0: track-swap test (replicate 1 with one track from replicate 2)
+        if not args.no_swap_test:
+            for cond in (args.cond_a, args.cond_b):
+                if len(sc[cond]) < 2:
+                    continue
+                sw = swap_rows(sc_mats[cond][0], sc_mats[cond][1], sc[cond][0], vn,
+                               args.min_signal, args.prior_strength)
+                for r in sw:
+                    srows.append(dict(variant=variant, condition=cond,
+                                      base=sc_names[cond][0], donor=sc_names[cond][1], **r))
+                text.append("  track swap %s (%s with one track from %s): top-1%% overlap with "
+                            "the unchanged scores; rows = swapped track, columns = scored track"
+                            % (cond, sc_names[cond][0], sc_names[cond][1]))
+                text.append("    %-12s %s" % ("", "  ".join("%8s" % n[:8] for n in vn)))
+                for sn in vn:
+                    text.append("    %-12s %s" % (sn[:12], "  ".join(
+                        "%8.2f" % r["top1_overlap"] for r in sw if r["swapped_track"] == sn)))
         text.append("")
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)) or ".", exist_ok=True)
+    _write_tsv(args.out + ".swap.tsv", srows)
     _write_tsv(args.out + ".direction.tsv", drows)
     _write_tsv(args.out + ".replicates.tsv", crows)
     _write_tsv(args.out + ".lead_tracks.tsv", rows)
