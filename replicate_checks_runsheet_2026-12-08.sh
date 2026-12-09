@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # ----------------------------------------------------------------------
 # Title    : replicate_checks_runsheet_2026-12-08.sh
-# Version  : 1.0.0  (2026-12-08)
+# Version  : 1.1.0  (2026-12-08; 1.1.0: check 2 reads the BigWigs of
+#            config/samples.tsv - the production qcats hold no raw: field,
+#            so job 28871352 of version 1.0.0 could not run)
 # Authors  : Katharina E. Hayer (Nina) and Claude (Anthropic, Fable 5.2),
 #            co-created
 # Date     : 2026-12-08
@@ -9,8 +11,9 @@
 #            Check 1: Spearman of the SCORES on bins where the track scores
 #                     (existing option of compare_qcat.py, off by default).
 #            Check 2: replicate concordance of the RAW signal and of the
-#                     score on the same bins (new replicate_concordance.py;
-#                     reads the raw: field the per-sample qcats already hold).
+#                     score on the same bins (replicate_concordance.py 2.0.0;
+#                     scores from the per-sample qcats, raw signal from the
+#                     BigWigs named in config/samples.tsv).
 # Status   : NOT run on real data. bash -n checked; replicate_concordance.py
 #            was tested on synthetic qcat files only.
 # Use      : it is safe to run as one script (two sbatch jobs, one quick
@@ -28,13 +31,11 @@ mkdir -p "$OUTD/logs"
 ls "$REPO/replicate_concordance.py" "$RUN/samples.qcat.tsv" || exit 1
 cat "$RUN/samples.qcat.tsv"
 
-# Do the per-sample qcats carry the raw signal? (needed for check 2)
-Q1=$(awk -F'\t' 'NR==2{print $NF}' "$RUN/samples.qcat.tsv")
-echo "first qcat: $Q1"
-zcat "$Q1" | head -n 2 | cut -c1-400
-zcat "$Q1" | head -n 1000 | grep -c 'raw:'      # expect 1000
+ls config/samples.tsv || exit 1
 
 # ---- 1. check 1: nonzero-only Spearman of the scores -----------------
+# ALREADY SUBMITTED on 2026-12-08 as jobs 28871350 (both) and 28871351 (any):
+# skip this block unless they failed.
 # mode both = per pair and track, only bins where BOTH samples score > 0
 # mode any  = bins where at least one of the two scores > 0
 # Writes spearman_nonzero_only.pdf and spearman_nonzero_diagnostics.tsv
@@ -55,7 +56,8 @@ done
 sbatch -p defq,dbhiq --mem=32G --time=06:00:00 -c 1 \
   -J repl_conc -o "$OUTD/logs/replicate_concordance.%j.log" \
   --wrap "env -u PYTHONPATH python $REPO/replicate_concordance.py \
-    --sheet $RUN/samples.qcat.tsv --categories $CATS --chroms chr6 chr12 \
+    --sheet $RUN/samples.qcat.tsv --bw-sheet config/samples.tsv --base-dir $REPO \
+    --categories $CATS --chroms chr6 chr12 \
     --out $OUTD/replicate_concordance_chr6_chr12"
 
 squeue -u "$USER"

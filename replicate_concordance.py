@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # ----------------------------------------------------------------------
 # Title    : replicate_concordance.py
-# Version  : 1.1.0  (2026-12-08; 1.1.0 adds score_pearson; the figure and
+# Version  : 2.0.0  (2026-12-08; 2.0.0 reads the raw signal from the
+#            BigWigs of the run's sample sheet: the production qcats hold
+#            no raw: field, so 1.x could not run on them. 1.1.0 adds score_pearson; the figure and
 #            the printed summary use Pearson on the signal_any set, because
 #            Spearman inside a top-x% set is lowered by range truncation)
 # Authors  : Katharina E. Hayer (Nina) and Claude (Anthropic, Fable 5.2),
@@ -10,7 +12,8 @@
 # ----------------------------------------------------------------------
 """
 Per-track replicate concordance of the RAW input signal and of the BEARING
-SCORE, on the same bins, from the per-sample qcat files.
+SCORE, on the same bins. Scores come from the per-sample qcat files, raw
+signal from the BigWigs named in the run's sample sheet.
 
 WHY
 compare_qcat.py's spearman.pdf correlates per-bin SCORES over every bin in
@@ -24,10 +27,13 @@ If (1) is high and (2) is low, the scoring step loses the information. If
 both are low, the input tracks disagree.
 
 HOW
-Each per-sample qcat row carries the per-track scores (qcat:[[score,idx],..])
-and the pre-normalisation signal of every track (raw:[s1..sK]). Both are read
-for the chosen chromosomes and placed on the fixed bin grid, so samples are
-aligned by position. For every sample pair and track:
+Per-track scores are read from each per-sample qcat (qcat:[[score,idx],..]).
+The raw signal is the mean of each BigWig over the same bins (NaN = 0,
+absolute value, so the negative-strand RNA track is positive), which is what
+bigwig_to_qcat.py feeds into the score before any normalisation. Both are
+placed on the fixed bin grid for the chosen chromosomes, so samples are
+aligned by position; only bins that have a qcat row in both samples are
+used. For every sample pair and track:
 
   bin sets
     signal_any  bins where the raw signal is > 0 in at least one of the two
@@ -58,6 +64,8 @@ OUTPUT
 EXAMPLE (from workflow/)
   python ../replicate_concordance.py \
       --sheet results_prior1_n100_l1/samples.qcat.tsv \
+      --bw-sheet config/samples.tsv \
+      --base-dir /mnt/isilon/bassing_lab/integration_paper/bearing \
       --categories ../categories/mm10_6track_panel.yaml \
       --chroms chr6 chr12 \
       --out results_prior1_n100_l1/signature_2026-12-08/replicate_concordance_chr6_chr12
@@ -124,19 +132,55 @@ def parse_meta(meta):
     return json.loads(meta[qs + 5:]), None
 
 
-def load_sample(qcat_path, chroms, n_tracks, bin_size):
-    """Dense per-chromosome arrays on the bin grid.
-    Returns (raw, score, n_tracks, bin_size); raw/score: dict chrom ->
-    float32 [n_grid, n_tracks], NaN where the sample has no row."""
+def read_bw_sheet(path, base_dir):
+    """config/samples.tsv: columns sample, bw (comma-separated BigWigs in
+    panel order). Rows may be shorter than the header. Returns
+    {sample: [bigwig paths]}; relative paths are tried as given, then under
+    --base-dir, then next to the sheet."""
+    out, header = {}, None
+    sheet_dir = os.path.dirname(os.path.abspath(path))
+    with open(path) as fh:
+        for line in fh:
+            line = line.rstrip("\n")
+            if not line.strip() or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if header is None:
+                header = [h.strip().lower() for h in parts]
+                if "sample" not in header or "bw" not in header:
+                    sys.exit("%s needs the columns sample and bw" % path)
+                continue
+            row = dict(zip(header, [p.strip() for p in parts]))
+            if not row.get("sample") or not row.get("bw"):
+                continue
+            paths = []
+            for b in row["bw"].split(","):
+                b = b.strip()
+                cands = [b]
+                if base_dir:
+                    cands.append(os.path.join(base_dir, b))
+                cands.append(os.path.join(sheet_dir, b))
+                hit = [c for c in cands if os.path.exists(c)]
+                if not hit:
+                    sys.exit("BigWig not found for %s: %s (tried: %s)"
+                             % (row["sample"], b, "; ".join(cands)))
+                paths.append(hit[0])
+            out[row["sample"]] = paths
+    return out
+
+
+def load_scores(qcat_path, chroms, n_tracks, bin_size):
+    """Dense per-chromosome score arrays on the bin grid.
+    Returns (score, n_tracks, bin_size); score: dict chrom -> float32
+    [n_grid, n_tracks], NaN where the sample has no qcat row."""
     import pysam
     tbx = pysam.TabixFile(str(qcat_path))
-    raw, score = {}, {}
-    n_missing_raw = 0
+    score = {}
     for chrom in chroms:
         if chrom not in tbx.contigs:
             print("  %s: %s not in the file, skipped" % (os.path.basename(qcat_path), chrom))
             continue
-        starts, pairs_l, raws_l = [], [], []
+        starts, pairs_l = [], []
         for rec in tbx.fetch(chrom):
             f = rec.split("\t")
             if len(f) < 4:
@@ -144,37 +188,52 @@ def load_sample(qcat_path, chroms, n_tracks, bin_size):
             s, e = int(f[1]), int(f[2])
             if bin_size is None:
                 bin_size = e - s
-            pairs, rw = parse_meta(f[3])
-            if rw is None:
-                n_missing_raw += 1
+            pairs, _ = parse_meta(f[3])
+            if not pairs:
                 continue
-            if n_tracks is None:
-                n_tracks = len(rw)
             starts.append(s)
             pairs_l.append(pairs)
-            raws_l.append(rw)
         if not starts:
             continue
+        if n_tracks is None:
+            n_tracks = max(int(st) for pairs in pairs_l[:5000] for _, st in pairs)
         idx = np.asarray(starts, dtype=np.int64) // bin_size
-        n_grid = int(idx.max()) + 1
-        r = np.full((n_grid, n_tracks), np.nan, dtype=np.float32)
-        sc = np.full((n_grid, n_tracks), np.nan, dtype=np.float32)
-        r[idx] = np.asarray(raws_l, dtype=np.float32)
+        sc = np.full((int(idx.max()) + 1, n_tracks), np.nan, dtype=np.float32)
         sc[idx] = 0.0
         for i, pairs in zip(idx, pairs_l):
             for val, st in pairs:
                 j = int(st) - 1
                 if 0 <= j < n_tracks:
                     sc[i, j] = float(val)
-        raw[chrom], score[chrom] = r, sc
+        score[chrom] = sc
     tbx.close()
-    if n_missing_raw:
-        print("  WARNING %s: %d rows without a raw: field were skipped"
-              % (os.path.basename(qcat_path), n_missing_raw))
-    if not raw:
-        sys.exit("no rows with a raw: field read from %s (the qcat must be written "
-                 "with raw signal)" % qcat_path)
-    return raw, score, n_tracks, bin_size
+    if not score:
+        sys.exit("no rows read from %s on %s" % (qcat_path, ", ".join(chroms)))
+    return score, n_tracks, bin_size
+
+
+def load_raw(bw_paths, chroms, sizes, bin_size):
+    """Mean BigWig signal per grid bin, [n_grid, n_tracks] per chromosome."""
+    import pyBigWig
+    raw = {c: np.zeros((sizes[c], len(bw_paths)), dtype=np.float32) for c in chroms}
+    for t, path in enumerate(bw_paths):
+        bw = pyBigWig.open(path)
+        for c in chroms:
+            clen = bw.chroms(c)
+            if clen is None:
+                print("  %s: %s not in the BigWig, left at 0" % (os.path.basename(path), c))
+                continue
+            end = min(int(clen), sizes[c] * bin_size)
+            v = bw.values(c, 0, end, numpy=True)
+            v = np.abs(np.nan_to_num(v, nan=0.0)).astype(np.float32)
+            n_full = end // bin_size
+            if n_full:
+                raw[c][:n_full, t] = v[:n_full * bin_size].reshape(n_full, bin_size).mean(axis=1)
+            if end > n_full * bin_size and n_full < sizes[c]:
+                raw[c][n_full, t] = v[n_full * bin_size:].mean()
+            del v
+        bw.close()
+    return raw
 
 
 def stack(d, chroms, n_tracks, sizes):
@@ -225,6 +284,12 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sheet", required=True, help="samples.qcat.tsv of the run")
     ap.add_argument("--out", required=True, help="output prefix (no extension)")
+    ap.add_argument("--bw-sheet", required=True,
+                    help="the run's sample sheet with a bw column "
+                         "(workflow/config/samples.tsv)")
+    ap.add_argument("--base-dir", default=None,
+                    help="directory the relative BigWig paths of --bw-sheet "
+                         "resolve against (data_dir of config.yaml)")
     ap.add_argument("--chroms", nargs="+", default=["chr6", "chr12"],
                     help="chromosomes to read (default chr6 chr12; every extra "
                          "chromosome costs time and memory in every sample)")
@@ -234,17 +299,28 @@ def main():
     a = ap.parse_args()
 
     samples = read_sheet(a.sheet)
+    bws = read_bw_sheet(a.bw_sheet, a.base_dir)
+    miss = [s["sample"] for s in samples if s["sample"] not in bws]
+    if miss:
+        sys.exit("samples of --sheet without a bw row in --bw-sheet: %s" % ", ".join(miss))
     n_tracks, bin_size = None, None
-    data = []
+    scores = []
     for s in samples:
-        print("reading %s ..." % s["sample"])
-        raw, score, n_tracks, bin_size = load_sample(s["qcat"], a.chroms, n_tracks, bin_size)
-        data.append((raw, score))
-    chroms = [c for c in a.chroms if any(c in d[0] for d in data)]
-    sizes = {c: max(d[0][c].shape[0] for d in data if c in d[0]) for c in chroms}
-    RAW = [stack(d[0], chroms, n_tracks, sizes) for d in data]
-    SCO = [stack(d[1], chroms, n_tracks, sizes) for d in data]
-    del data
+        print("reading scores %s ..." % s["sample"])
+        sc, n_tracks, bin_size = load_scores(s["qcat"], a.chroms, n_tracks, bin_size)
+        scores.append(sc)
+    chroms = [c for c in a.chroms if any(c in d for d in scores)]
+    sizes = {c: max(d[c].shape[0] for d in scores if c in d) for c in chroms}
+    SCO = [stack(d, chroms, n_tracks, sizes) for d in scores]
+    del scores
+    RAW = []
+    for s in samples:
+        if len(bws[s["sample"]]) != n_tracks:
+            sys.exit("%s: %d BigWigs in --bw-sheet, %d tracks in the qcat"
+                     % (s["sample"], len(bws[s["sample"]]), n_tracks))
+        print("reading BigWigs %s ..." % s["sample"])
+        RAW.append(stack(load_raw(bws[s["sample"]], chroms, sizes, bin_size),
+                         chroms, n_tracks, sizes))
     print("bin size %d, %d tracks, %d grid bins on %s"
           % (bin_size, n_tracks, RAW[0].shape[0], ", ".join(chroms)))
 
@@ -265,7 +341,7 @@ def main():
         for t in range(n_tracks):
             ra, rb = RAW[i][:, t], RAW[j][:, t]
             sa, sb = SCO[i][:, t], SCO[j][:, t]
-            valid = np.isfinite(ra) & np.isfinite(rb)
+            valid = np.isfinite(sa) & np.isfinite(sb)
             ta1, tb1 = top_mask(ra, valid, 0.01), top_mask(rb, valid, 0.01)
             ta5, tb5 = top_mask(ra, valid, 0.05), top_mask(rb, valid, 0.05)
             sets = [("signal_any", valid & ((ra > 0) | (rb > 0))),
