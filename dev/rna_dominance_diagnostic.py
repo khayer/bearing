@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
 # ----------------------------------------------------------------------
 # File     : dev/rna_dominance_diagnostic.py
-# Version  : 1.2.0
-# Date     : 2026-11-08 (1.2.0: per-track tail statistics of the raw signal,
+# Version  : 1.3.0
+# Date     : 2026-12-08 (1.3.0: variants xs_nzq, xs_match and xs_match_nzq =
+#            per-track quantile normalisation ACROSS samples, to remove
+#            library-wide differences in one track; per-track direction balance of the
+#            differential, PREFIX.direction.tsv; replicate concordance of
+#            the scores per track and variant, PREFIX.replicates.tsv.
+#            Production scoring unchanged.
+#            1.2.0 2026-11-08: per-track tail statistics of the raw signal,
 #            PREFIX.tail_stats.tsv, and --tail-only; scoring unchanged.
 #            1.1.0 2026-11-07: data-dependent transform variants log1p_rna
 #            and asinh_auto, known-region check, lead-share of top bins;
@@ -34,6 +40,35 @@ regions in each:
   merge_strands_nzq both
   log1p_rna         (1.1.0) RNA tracks only: x -> log1p(x / c_i)
   asinh_auto        (1.1.0) every track: x -> asinh(x / c_i)
+  xs_nzq            (1.3.0) ACROSS samples, one track at a time: the nonzero
+                    values of track i in every sample read (both conditions,
+                    all replicates) are mapped by rank onto one shared
+                    reference distribution (the production function
+                    nonzero_quantile_normalize_columns with samples as
+                    columns). A library whose track i is globally higher,
+                    lower or more compressed than the same track in the
+                    other samples is brought onto the common scale. Zeros
+                    stay zero and the rank order inside a sample is kept, so
+                    WHERE a sample has its strongest signal is unchanged.
+                    Tracks keep their different scales relative to each
+                    other (RNA stays heavy-tailed).
+  xs_match          (1.3.0) xs_nzq after matching SPARSITY: for track i,
+                    every sample keeps only as many bins as the sparsest
+                    sample has nonzero (its own highest ones; the rest are
+                    set to 0), then xs_nzq. Libraries differ not only in
+                    scale but in how much of the genome carries low
+                    background signal (for example 21% against 71% nonzero
+                    bins in the cohesin tracks); xs_nzq keeps that
+                    difference, xs_match removes it.
+  xs_match_nzq      (1.3.0) xs_match, then the within-sample nzq of above
+                    (tracks also brought onto one scale inside each sample)
+
+What the xs_ variants assume: that the distribution of a track over the chromosomes
+read is the same in every sample, i.e. that differences between conditions
+are local, not global. That is reasonable for two conditions of one cell
+stage (DN vs EbKO) and questionable between cell types. With one library
+platform per condition a real global difference and a library difference
+cannot be told apart; these variants remove both.
 
 c_i is DATA-DEPENDENT: the median of the nonzero raw values of track i, pooled
 over all samples of both conditions and all chromosomes read (one cofactor per
@@ -74,6 +109,21 @@ OUTPUT (--out PREFIX)
                           q99.9/q50 (the dynamic range of the track). With
                           --tail-only only this file and the summary are
                           written (no scoring).
+  PREFIX.direction.tsv    (1.3.0) per variant x track: among the tested bins
+                          with a nonzero differential in that track, the
+                          number of bins and the fraction higher in
+                          condition A, the signed sum / absolute sum of the
+                          differential (0 = balanced, +1 = all A-higher),
+                          and the same two numbers for the bins the track
+                          leads. A track that is globally shifted between
+                          the two conditions shows a fraction far from 0.5.
+  PREFIX.replicates.tsv   (1.3.0) per variant x condition x replicate pair x
+                          track: Spearman and Pearson of the per-bin scores
+                          over bins where at least one of the two scores > 0
+                          (any) and Spearman where both do (both), with the
+                          bin counts, and the Jaccard overlap of the two
+                          top-1% score sets. "between" rows give the same for
+                          one replicate of A against one of B.
   PREFIX.background_q.tsv background composition Q per variant and sample
   PREFIX.summary.txt      human-readable
 
@@ -109,9 +159,10 @@ sys.path.insert(0, REPO)
 
 import bigwig_to_qcat as b2q  # noqa: E402  production scorer
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 VARIANTS = ("production", "merge_strands", "nzq", "merge_strands_nzq",
-            "log1p_rna", "asinh_auto")
+            "log1p_rna", "asinh_auto", "xs_nzq", "xs_match", "xs_match_nzq")
+XS_VARIANTS = ("xs_nzq", "xs_match", "xs_match_nzq")
 DEFAULT_REGIONS = ("DJ_RC=chr6:41500000-41551500,"
                    "Vbeta_cluster=chr6:41040000-41290000,"
                    "Trbv1=chr6:40880000-40905000,"
@@ -300,12 +351,60 @@ def merge_strands(x, ip, im):
     return y
 
 
-def variant_matrix(raw, variant, ip, im, cof=None):
+def cross_sample_nzq(data, match_sparsity=False):
+    """Per-track nonzero-quantile normalisation ACROSS samples.
+    match_sparsity: first keep, in every sample, only its k highest bins of
+    the track, k = the smallest number of nonzero bins of that track in any
+    sample (ties at the threshold are kept); the other bins are set to 0.
+    data = {sample: (cond, {chrom: (bins, m)})}. For each track, the column of
+    every sample (chromosomes concatenated) becomes one column of a matrix
+    that is passed to the production nonzero_quantile_normalize_columns, so
+    the samples share one reference distribution for that track. Returns
+    {sample: {chrom: normalised matrix}} with the shapes of the input."""
+    samples = list(data)
+    chroms = list(data[samples[0]][1])
+    lens = [data[samples[0]][1][c][1].shape[0] for c in chroms]
+    n_tracks = data[samples[0]][1][chroms[0]][1].shape[1]
+    out = {s: {c: np.zeros((lens[k], n_tracks), dtype=np.float64)
+               for k, c in enumerate(chroms)} for s in samples}
+    for j in range(n_tracks):
+        M = np.column_stack([
+            np.concatenate([np.clip(data[s][1][c][1][:, j].astype(np.float64), 0.0, None)
+                            for c in chroms]) for s in samples])
+        if match_sparsity:
+            k = int((M > 0).sum(axis=0).min())
+            if k == 0:
+                M[:] = 0.0
+            else:
+                for si in range(M.shape[1]):
+                    col = M[:, si]
+                    if int((col > 0).sum()) > k:
+                        thr = np.partition(col, col.size - k)[col.size - k]
+                        col[col < thr] = 0.0
+        N = b2q.nonzero_quantile_normalize_columns(M)
+        for si, s in enumerate(samples):
+            a = 0
+            for k, c in enumerate(chroms):
+                out[s][c][:, j] = N[a:a + lens[k], si]
+                a += lens[k]
+    return out
+
+
+def variant_matrix(raw, variant, ip, im, cof=None, xs=None):
     """(signal used for P and the prior, pre-normalisation signal used for the
     low-signal mask) for one chromosome of one sample. For every variant the
     mask signal is the untransformed (clipped, strand-merged where relevant)
-    raw signal, so the masked bins are the same as in production."""
+    raw signal, so the masked bins are the same as in production. xs = this
+    sample's cross-sample-normalised matrix for the chromosome (xs_ variants)."""
     x = np.clip(raw.astype(np.float64), 0.0, None)
+    if variant in XS_VARIANTS:
+        if xs is None:
+            raise ValueError("variant %s needs the cross-sample matrix" % variant)
+        pre = x
+        x = np.array(xs, dtype=np.float64)
+        if variant == "xs_match_nzq":
+            x = b2q.normalize_signal_matrix(x, method="nonzero-quantile")
+        return x, pre
     if variant in ("merge_strands", "merge_strands_nzq"):
         x = merge_strands(x, ip, im)
     pre = x.copy()
@@ -319,12 +418,14 @@ def variant_matrix(raw, variant, ip, im, cof=None):
     return x, pre
 
 
-def score_sample(sample_data, variant, ip, im, min_signal, alpha, cof=None):
+def score_sample(sample_data, variant, ip, im, min_signal, alpha, cof=None, xs=None):
     """KL scores (bins x tracks, chromosomes concatenated) and Q, with Q = the
-    mean of P over all bins read, as production computes it genome-wide."""
+    mean of P over all bins read, as production computes it genome-wide.
+    xs = {chrom: matrix} of this sample from cross_sample_nzq (xs_ variants)."""
     mats, pres, Ps = [], [], []
     for chrom in sample_data:
-        x, pre = variant_matrix(sample_data[chrom][1], variant, ip, im, cof)
+        x, pre = variant_matrix(sample_data[chrom][1], variant, ip, im, cof,
+                                None if xs is None else xs[chrom])
         mats.append(x)
         pres.append(pre)
         Ps.append(b2q.signals_to_prob(x))
@@ -344,6 +445,70 @@ def variant_names(names, variant, ip, im):
         del out[im]
         return out
     return list(names)
+
+
+# ---------------------------------------------------------------------------
+# Direction balance and replicate concordance (1.3.0)
+# ---------------------------------------------------------------------------
+
+def direction_rows(d, tested, names):
+    """Per track, among tested bins: how one-sided is the differential?"""
+    rows = []
+    if tested.size == 0:
+        return rows
+    dt = d[tested]
+    lead = np.argmax(np.abs(dt), axis=1)
+    for i, name in enumerate(names):
+        v = dt[:, i]
+        nz = v[v != 0]
+        vl = v[lead == i]
+        vl = vl[vl != 0]
+
+        def _f(x):
+            return float((x > 0).mean()) if x.size else float("nan")
+
+        def _b(x):
+            a = float(np.abs(x).sum())
+            return float(x.sum() / a) if a > 0 else float("nan")
+        rows.append(dict(track=name, n_bins=int(nz.size), frac_a_higher=_f(nz),
+                         signed_over_abs=_b(nz), n_lead=int(vl.size),
+                         frac_a_higher_lead=_f(vl), signed_over_abs_lead=_b(vl)))
+    return rows
+
+
+def _top_set(v, frac=0.01):
+    pos = np.where(v > 0)[0]
+    if pos.size == 0:
+        return np.zeros(v.shape, dtype=bool)
+    k = max(1, int(round(pos.size * frac)))
+    thr = np.partition(v[pos], pos.size - k)[pos.size - k]
+    return v >= thr
+
+
+def pair_concordance(sa, sb, names):
+    """Per-track concordance of two score matrices (bins x tracks)."""
+    from scipy.stats import spearmanr
+    rows = []
+    for i, name in enumerate(names):
+        a = sa[:, i].astype(np.float64)
+        b = sb[:, i].astype(np.float64)
+        any_ = (a > 0) | (b > 0)
+        both = (a > 0) & (b > 0)
+
+        def _sp(m):
+            if int(m.sum()) < 3 or np.ptp(a[m]) == 0 or np.ptp(b[m]) == 0:
+                return float("nan")
+            return float(spearmanr(a[m], b[m])[0])
+        pe = float("nan")
+        if int(any_.sum()) >= 3 and np.std(a[any_]) > 0 and np.std(b[any_]) > 0:
+            pe = float(np.corrcoef(a[any_], b[any_])[0, 1])
+        ta, tb = _top_set(a), _top_set(b)
+        un = int((ta | tb).sum())
+        rows.append(dict(track=name, n_any=int(any_.sum()), n_both=int(both.sum()),
+                         spearman_any=_sp(any_), pearson_any=pe,
+                         spearman_both=_sp(both),
+                         top1_overlap=(float((ta & tb).sum()) / un) if un else float("nan")))
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -530,6 +695,10 @@ def main(argv=None):
     end_of = np.concatenate(end_of)
 
     rows, qrows, rrows, text = [], [], [], []
+    drows, crows = [], []
+    xs_all = cross_sample_nzq(data) if "xs_nzq" in variants else None
+    xs_match_all = (cross_sample_nzq(data, match_sparsity=True)
+                    if any(v in ("xs_match", "xs_match_nzq") for v in variants) else None)
     text.append("cofactors c_i (median nonzero raw value, pooled): "
                 + "  ".join("%s %.4g" % (names[i], cof[i]) for i in range(len(names))))
     text.append("")
@@ -540,10 +709,15 @@ def main(argv=None):
         vn = variant_names(names, variant, ip, im)
         nt = len(vn)
         sc = {args.cond_a: [], args.cond_b: []}
+        sc_names = {args.cond_a: [], args.cond_b: []}
         for sample, (cond, sd) in data.items():
             s, Q = score_sample(sd, variant, ip, im, args.min_signal,
-                                args.prior_strength, cof)
+                                args.prior_strength, cof,
+                                (xs_all[sample] if variant == "xs_nzq"
+                                 else xs_match_all[sample] if variant in XS_VARIANTS
+                                 else None))
             sc[cond].append(s)
+            sc_names[cond].append(sample)
             qrows.append(dict(variant=variant, sample=sample, condition=cond,
                               **{vn[i]: float(Q[i]) for i in range(nt)}))
         d = np.mean(sc[args.cond_a], axis=0) - np.mean(sc[args.cond_b], axis=0)
@@ -593,9 +767,41 @@ def main(argv=None):
                         % (r["region"], r["tested"],
                            "  ".join("%s %d" % (k, v) for k, v in r.items() if k.startswith("in_")),
                            r["best_rank_pct"], r["lead"]))
+        # 1.3.0: direction balance of the differential, per track
+        dr = direction_rows(d, tested, vn)
+        for r in dr:
+            drows.append(dict(variant=variant, **r))
+        text.append("  share of tested bins higher in %s, per track (all bins with a "
+                    "differential | bins the track leads):" % args.cond_a)
+        text.append("    " + "  ".join("%s %.2f|%.2f" % (r["track"], r["frac_a_higher"],
+                                                         r["frac_a_higher_lead"])
+                                       for r in dr))
+        # 1.3.0: replicate concordance of the scores, per track
+        pairs = []
+        for cond in (args.cond_a, args.cond_b):
+            for x in range(len(sc[cond])):
+                for y in range(x + 1, len(sc[cond])):
+                    pairs.append(("replicate", cond, sc_names[cond][x], sc_names[cond][y],
+                                  sc[cond][x], sc[cond][y]))
+        if sc[args.cond_a] and sc[args.cond_b]:
+            pairs.append(("between", "%s_vs_%s" % (args.cond_a, args.cond_b),
+                          sc_names[args.cond_a][0], sc_names[args.cond_b][0],
+                          sc[args.cond_a][0], sc[args.cond_b][0]))
+        for kind, cond, na, nb, xa, xb in pairs:
+            pc = pair_concordance(xa, xb, vn)
+            for r in pc:
+                crows.append(dict(variant=variant, pair_type=kind, condition=cond,
+                                  sample_a=na, sample_b=nb, **r))
+            text.append("  %-9s %-12s Spearman any / both, top-1%% overlap:  %s"
+                        % (kind, cond, "  ".join(
+                            "%s %.2f/%.2f,%.2f" % (r["track"], r["spearman_any"],
+                                                   r["spearman_both"], r["top1_overlap"])
+                            for r in pc)))
         text.append("")
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)) or ".", exist_ok=True)
+    _write_tsv(args.out + ".direction.tsv", drows)
+    _write_tsv(args.out + ".replicates.tsv", crows)
     _write_tsv(args.out + ".lead_tracks.tsv", rows)
     _write_tsv(args.out + ".background_q.tsv", qrows)
     _write_tsv(args.out + ".regions.tsv", rrows)
