@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 # ----------------------------------------------------------------------
 # Title    : plot_genomewide_manhattan.py
-# Version  : 1.1.0  (2026-12-08; 1.1.0 also reads reduced-panel tables
-#            without kl_ or significant_fdr columns)
+# Version  : 1.2.0  (2026-12-08; 1.2.0 drops unplaced contigs unless
+#            --all-contigs, staggers highlight labels, fixes the empty-set
+#            bar; 1.1.0 also reads reduced-panel tables without kl_ or
+#            significant_fdr columns)
 # Authors  : Katharina E. Hayer (Nina) and Claude (Anthropic, Fable 5.2),
 #            co-created
 # Date     : 2026-12-08
@@ -103,12 +105,23 @@ def main():
     ap.add_argument("--label-a", default=None, help="first-named condition")
     ap.add_argument("--label-b", default=None, help="second-named condition")
     ap.add_argument("--title", default=None)
+    ap.add_argument("--all-contigs", action="store_true",
+                    help="keep unplaced / random contigs and chrM (default: "
+                         "chr1..chrN, chrX, chrY only; counts then refer to "
+                         "those chromosomes)")
     ap.add_argument("--max-faint", type=int, default=400000,
                     help="draw at most this many non-significant bins "
                          "(random subsample, seed 1; counts use all bins)")
     a = ap.parse_args()
 
     df = pd.read_csv(a.stats, sep="\t", dtype={"chrom": str, "direction": str})
+    if not a.all_contigs:
+        canon = df["chrom"].str.match(r"^(chr)?(\d+|X|Y)$")
+        n_drop = int((~canon).sum())
+        if n_drop:
+            print("dropped %d bins on %d unplaced contigs / chrM (--all-contigs keeps them)"
+                  % (n_drop, df.loc[~canon, "chrom"].nunique()))
+        df = df.loc[canon].reset_index(drop=True)
     need = ["chrom", "start", "end", "pval"]
     miss = [c for c in need if c not in df.columns]
     if miss:
@@ -232,14 +245,24 @@ def main():
     ax.axhline(0, color="black", lw=0.6)
 
     ymax = max(1.0, float(np.abs(ys).max()) * 1.12)
+    hl = []
     for name, hc, hs, he in parse_highlight(a.highlight):
         if hc not in offs:
             print("highlight %s: %s not in the table, skipped" % (name, hc))
             continue
-        xm = offs[hc] + (hs + he) / 2.0
+        hl.append((offs[hc] + (hs + he) / 2.0, name))
+    hl.sort()
+    level, last_x = 0, None
+    for xm, name in hl:
+        # labels closer than 6% of the axis go one row lower (up to 4 rows)
+        if last_x is not None and (xm - last_x) < 0.06 * cum:
+            level = (level + 1) % 4
+        else:
+            level = 0
+        last_x = xm
         ax.axvline(xm, color="black", lw=0.6, ls=":", zorder=1)
-        ax.text(xm, ymax * 0.98, name, ha="center", va="top", fontsize=9,
-                bbox=dict(fc="white", ec="none", pad=1.0))
+        ax.text(xm, ymax * (0.98 - 0.075 * level), name, ha="center", va="top",
+                fontsize=8, bbox=dict(fc="white", ec="none", pad=0.8), zorder=5)
 
     ax.set_xlim(0, cum)
     ax.set_ylim(-ymax, ymax)
@@ -283,6 +306,7 @@ def main():
                         for l, m in sets], fontsize=8)
     bx.yaxis.tick_right()
     bx.set_xlim(0, 100)
+    bx.set_ylim(-0.6, len(sets) - 0.4)
     bx.set_xlabel("bins led by track (%)")
     bx.set_title("lead track" + (" (kept tracks only)" if a.keep else ""),
                  fontsize=10, loc="left")
