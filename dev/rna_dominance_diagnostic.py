@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 # ----------------------------------------------------------------------
 # File     : dev/rna_dominance_diagnostic.py
-# Version  : 1.4.0
-# Date     : 2026-12-08 (1.4.0: track-swap test, PREFIX.swap.tsv: how much
+# Version  : 1.5.0
+# Date     : 2026-12-09 (1.5.0: variants indep and xs_match_indep = each
+#            track scored against its OWN background, no composition across
+#            tracks (test of option F3, claude/scoring_options_2026-12-09.md);
+#            existing variants unchanged.
+#            1.4.0 2026-12-08: track-swap test, PREFIX.swap.tsv: how much
 #            does replicate noise in ONE input track move the score of
 #            every track? Scoring unchanged.
 #            1.3.0: variants xs_nzq, xs_match and xs_match_nzq =
@@ -65,6 +69,31 @@ regions in each:
                     difference, xs_match removes it.
   xs_match_nzq      (1.3.0) xs_match, then the within-sample nzq of above
                     (tracks also brought onto one scale inside each sample)
+  indep             (1.5.0) EACH TRACK SCORED ON ITS OWN. Production forms one
+                    composition per bin over all tracks (P_bi = x_bi / sum_j
+                    x_bj), so the score of track i moves whenever another
+                    track of the bin moves (the coupling the track-swap test
+                    shows). indep replaces the composition across tracks by
+                    a two-part composition of track i against its own
+                    background level c_i:
+                        P_bi = x_bi / (x_bi + c_i)
+                        Q_i  = mean over all bins read of P_bi (per sample,
+                               as production computes Q)
+                        s_bi = max( P_bi * log2(P_bi / Q_i), 0 )
+                    c_i = the cofactor below (median nonzero raw value of
+                    track i, pooled over all samples of both conditions, so
+                    between-condition differences are kept). Same KL form
+                    as production; no other track enters s_bi. x = 0 gives
+                    P = 0 and score 0, so no pseudocount, no composition
+                    prior and no low-signal mask are needed (none is
+                    applied; c_i plays the role of the prior: a bin far
+                    below c_i has P near 0). The maximum score of track i is
+                    log2(1 / Q_i): a track with signal almost everywhere
+                    (ATAC) has a small range, a sparse track a large one.
+                    The track-swap test is trivially 1.00 off the diagonal
+                    for this variant (by construction).
+  xs_match_indep    (1.5.0) xs_match, then indep (c_i = median nonzero value
+                    of the xs_match signal, pooled over the samples)
 
 What the xs_ variants assume: that the distribution of a track over the chromosomes
 read is the same in every sample, i.e. that differences between conditions
@@ -182,10 +211,12 @@ sys.path.insert(0, REPO)
 
 import bigwig_to_qcat as b2q  # noqa: E402  production scorer
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 VARIANTS = ("production", "merge_strands", "nzq", "merge_strands_nzq",
-            "log1p_rna", "asinh_auto", "xs_nzq", "xs_match", "xs_match_nzq")
-XS_VARIANTS = ("xs_nzq", "xs_match", "xs_match_nzq")
+            "log1p_rna", "asinh_auto", "xs_nzq", "xs_match", "xs_match_nzq",
+            "indep", "xs_match_indep")
+XS_VARIANTS = ("xs_nzq", "xs_match", "xs_match_nzq", "xs_match_indep")
+INDEP_VARIANTS = ("indep", "xs_match_indep")
 DEFAULT_REGIONS = ("DJ_RC=chr6:41500000-41551500,"
                    "Vbeta_cluster=chr6:41040000-41290000,"
                    "Trbv1=chr6:40880000-40905000,"
@@ -313,6 +344,41 @@ def track_cofactors(data):
         v = np.concatenate(parts) if parts else np.array([])
         cof.append(float(np.median(v)) if v.size else 1.0)
     return np.array(cof, dtype=np.float64)
+
+
+def cofactors_from_mats(mats):
+    """(1.5.0) Median nonzero value per track, pooled over
+    mats = {sample: {chrom: matrix}} (for xs_match_indep). 1 if none."""
+    pooled = None
+    for sm in mats.values():
+        for m in sm.values():
+            m = np.clip(np.asarray(m, dtype=np.float64), 0.0, None)
+            if pooled is None:
+                pooled = [[] for _ in range(m.shape[1])]
+            for i in range(m.shape[1]):
+                v = m[:, i]
+                pooled[i].append(v[v > 0])
+    cof = []
+    for parts in pooled:
+        v = np.concatenate(parts) if parts else np.array([])
+        cof.append(float(np.median(v)) if v.size else 1.0)
+    return np.array(cof, dtype=np.float64)
+
+
+def indep_scores(X, cof):
+    """(1.5.0) Per-track scores without composition across tracks.
+    X = (bins x tracks) signal, cof = per-track background level c_i (> 0).
+    P_bi = x / (x + c_i); Q_i = mean_b P_bi; s = max(P log2(P/Q), 0); P = 0
+    gives 0. Column i of the result depends only on column i of X."""
+    x = np.clip(np.asarray(X, dtype=np.float64), 0.0, None)
+    c = np.asarray(cof, dtype=np.float64)
+    c = np.where(c > 0, c, 1.0)[np.newaxis, :]
+    P = x / (x + c)
+    Q = P.mean(axis=0)
+    Qb = np.where(Q > 0, Q, 1.0)[np.newaxis, :]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        s = np.where(P > 0, P * np.log2(P / Qb), 0.0)
+    return np.clip(s, 0.0, None), Q
 
 
 TAIL_QS = (0.5, 0.9, 0.99, 0.999)
@@ -454,10 +520,16 @@ def score_sample(sample_data, variant, ip, im, min_signal, alpha, cof=None, xs=N
                                 None if xs is None else xs[chrom])
         mats.append(x)
         pres.append(pre)
-        Ps.append(b2q.signals_to_prob(x))
-    P = np.concatenate(Ps)
+        if variant not in INDEP_VARIANTS:
+            Ps.append(b2q.signals_to_prob(x))
     X = np.concatenate(mats)
     PRE = np.concatenate(pres)
+    if variant in INDEP_VARIANTS:
+        s, Q = indep_scores(X, cof)
+        if keep is not None:
+            keep["X"], keep["PRE"] = X, PRE
+        return s.astype(np.float32), Q
+    P = np.concatenate(Ps)
     Q = P.mean(axis=0)
     s, _ = b2q.kl_scores_per_bin(P, Q, raw_signal_matrix=PRE, min_signal=min_signal,
                                  prior_strength=alpha, prior_source=X)
@@ -466,9 +538,12 @@ def score_sample(sample_data, variant, ip, im, min_signal, alpha, cof=None, xs=N
     return s.astype(np.float32), Q
 
 
-def score_matrices(X, PRE, min_signal, alpha):
+def score_matrices(X, PRE, min_signal, alpha, indep_cof=None):
     """Score a (bins x tracks) signal matrix exactly as score_sample does
-    after the variant's normalisation (1.4.0, for the track-swap test)."""
+    after the variant's normalisation (1.4.0, for the track-swap test).
+    indep_cof (1.5.0): score with indep_scores instead (indep variants)."""
+    if indep_cof is not None:
+        return indep_scores(X, indep_cof)[0].astype(np.float32)
     P = b2q.signals_to_prob(X)
     Q = P.mean(axis=0)
     s, _ = b2q.kl_scores_per_bin(P, Q, raw_signal_matrix=PRE, min_signal=min_signal,
@@ -476,7 +551,7 @@ def score_matrices(X, PRE, min_signal, alpha):
     return s.astype(np.float32)
 
 
-def swap_rows(base, donor, s_base, names, min_signal, alpha):
+def swap_rows(base, donor, s_base, names, min_signal, alpha, indep_cof=None):
     """Track-swap test for one replicate pair. base / donor = dicts with the
     scored signal X and the mask signal PRE of two replicates. For each track
     i, base is rescored with column i taken from donor and compared, per
@@ -487,7 +562,7 @@ def swap_rows(base, donor, s_base, names, min_signal, alpha):
         PRE = base["PRE"].copy()
         X[:, i] = donor["X"][:, i]
         PRE[:, i] = donor["PRE"][:, i]
-        s_sw = score_matrices(X, PRE, min_signal, alpha)
+        s_sw = score_matrices(X, PRE, min_signal, alpha, indep_cof)
         for r in pair_concordance(s_base, s_sw, names):
             rows.append(dict(swapped_track=swapped, scored_track=r["track"],
                              n_any=r["n_any"], pearson_any=r["pearson_any"],
@@ -758,9 +833,16 @@ def main(argv=None):
     drows, crows, srows = [], [], []
     xs_all = cross_sample_nzq(data) if "xs_nzq" in variants else None
     xs_match_all = (cross_sample_nzq(data, match_sparsity=True)
-                    if any(v in ("xs_match", "xs_match_nzq") for v in variants) else None)
+                    if any(v in ("xs_match", "xs_match_nzq", "xs_match_indep")
+                           for v in variants) else None)
+    cof_xs_match = (cofactors_from_mats(xs_match_all)
+                    if "xs_match_indep" in variants else None)
     text.append("cofactors c_i (median nonzero raw value, pooled): "
                 + "  ".join("%s %.4g" % (names[i], cof[i]) for i in range(len(names))))
+    if cof_xs_match is not None:
+        text.append("cofactors of xs_match_indep (median nonzero xs_match value, pooled): "
+                    + "  ".join("%s %.4g" % (names[i], cof_xs_match[i])
+                                for i in range(len(names))))
     text.append("")
     text.extend(tail_text(trows))
     text.append("")
@@ -768,13 +850,14 @@ def main(argv=None):
     for variant in variants:
         vn = variant_names(names, variant, ip, im)
         nt = len(vn)
+        vcof = cof_xs_match if variant == "xs_match_indep" else cof
         sc = {args.cond_a: [], args.cond_b: []}
         sc_names = {args.cond_a: [], args.cond_b: []}
         sc_mats = {args.cond_a: [], args.cond_b: []}
         for sample, (cond, sd) in data.items():
             kept = None if args.no_swap_test else {}
             s, Q = score_sample(sd, variant, ip, im, args.min_signal,
-                                args.prior_strength, cof,
+                                args.prior_strength, vcof,
                                 (xs_all[sample] if variant == "xs_nzq"
                                  else xs_match_all[sample] if variant in XS_VARIANTS
                                  else None), keep=kept)
@@ -866,7 +949,8 @@ def main(argv=None):
                 if len(sc[cond]) < 2:
                     continue
                 sw = swap_rows(sc_mats[cond][0], sc_mats[cond][1], sc[cond][0], vn,
-                               args.min_signal, args.prior_strength)
+                               args.min_signal, args.prior_strength,
+                               vcof if variant in INDEP_VARIANTS else None)
                 for r in sw:
                     srows.append(dict(variant=variant, condition=cond,
                                       base=sc_names[cond][0], donor=sc_names[cond][1], **r))
