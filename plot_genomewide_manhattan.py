@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # ----------------------------------------------------------------------
 # Title    : plot_genomewide_manhattan.py
-# Version  : 1.2.0  (2026-12-08; 1.2.0 drops unplaced contigs unless
+# Version  : 1.3.0  (2026-12-08; 1.3.0 --diff-qcat colours a reduced-panel
+#            table by its largest kept track; 1.2.0 drops unplaced contigs unless
 #            --all-contigs, staggers highlight labels, fixes the empty-set
 #            bar; 1.1.0 also reads reduced-panel tables without kl_ or
 #            significant_fdr columns)
@@ -71,6 +72,53 @@ def load_categories(path):
     return names, colors
 
 
+def kept_tracks_from_qcat(path, keep, n_rows):
+    """Per-track values of the kept tracks for EVERY bin of a diff qcat.bgz,
+    in file order (the order dev/track_ablation.py --emit-stats writes).
+    Returns (chrom list sample, starts int64, values float32 [n, len(keep)])."""
+    import gzip
+    import json
+    col_of = {k: j for j, k in enumerate(keep)}
+    vals = np.zeros((n_rows, len(keep)), dtype=np.float32)
+    starts = np.zeros(n_rows, dtype=np.int64)
+    chrom_first, chrom_last = None, None
+    i = 0
+    with gzip.open(path, "rt") as fh:
+        for line in fh:
+            if line.startswith("#") or not line.strip():
+                continue
+            f = line.rstrip("\n").split("\t")
+            if len(f) < 4:
+                continue
+            col = f[3]
+            if col.startswith("{"):
+                pairs = json.loads(col).get("qcat", [])
+            else:
+                qs = col.find("qcat:")
+                if qs == -1:
+                    continue
+                rs = col.find(",raw:", qs)
+                pairs = json.loads(col[qs + 5:rs] if rs >= 0 else col[qs + 5:])
+            if i >= n_rows:
+                sys.exit("--diff-qcat has more bins than the stats table (%d): "
+                         "not the same comparison?" % n_rows)
+            if chrom_first is None:
+                chrom_first = f[0]
+            chrom_last = f[0]
+            starts[i] = int(f[1])
+            for score, idx in pairs:
+                j = col_of.get(int(idx))
+                if j is not None:
+                    vals[i, j] = float(score)
+            i += 1
+            if i % 2000000 == 0:
+                print("  ... %d bins read from the diff qcat" % i)
+    if i != n_rows:
+        sys.exit("--diff-qcat has %d bins, the stats table %d: not the same "
+                 "comparison?" % (i, n_rows))
+    return chrom_first, chrom_last, starts, vals
+
+
 def parse_highlight(items):
     out = []
     for it in items or []:
@@ -96,6 +144,12 @@ def main():
                     help="1-based track indices to use for the LEAD-TRACK call "
                          "only, e.g. 1,4,5,6 to ask which non-RNA track is "
                          "largest. The p-values are not changed.")
+    ap.add_argument("--diff-qcat", default=None,
+                    help="for a reduced-panel table (track_ablation.py "
+                         "--emit-stats, no kl_ columns): the observed "
+                         "compare/diff_<A>_vs_<B>.qcat.bgz it was made from. "
+                         "With --keep (the same indices as the ablation) the "
+                         "bins are coloured by the largest kept track.")
     ap.add_argument("--p-thresh", type=float, default=0.05)
     ap.add_argument("--fdr", type=float, default=0.05,
                     help="BH level, used only when the table has no "
@@ -115,6 +169,20 @@ def main():
     a = ap.parse_args()
 
     df = pd.read_csv(a.stats, sep="\t", dtype={"chrom": str, "direction": str})
+    qcat_keep = None
+    if a.diff_qcat and not [c for c in df.columns if c.startswith("kl_")]:
+        if not a.keep:
+            sys.exit("--diff-qcat needs --keep (the track indices of the ablation)")
+        qcat_keep = [int(x) for x in a.keep.split(",")]
+        print("reading kept tracks %s from %s ..." % (qcat_keep, a.diff_qcat))
+        c0, c1, st, vals = kept_tracks_from_qcat(a.diff_qcat, qcat_keep, len(df))
+        if (not np.array_equal(st, df["start"].to_numpy(dtype=np.int64))
+                or c0 != df["chrom"].iloc[0] or c1 != df["chrom"].iloc[-1]):
+            sys.exit("bin order of --diff-qcat and --stats differs: cannot join")
+        for j, k in enumerate(qcat_keep):
+            df["kl_%d" % k] = vals[:, j]
+        del vals, st
+        a.keep = None
     if not a.all_contigs:
         canon = df["chrom"].str.match(r"^(chr)?(\d+|X|Y)$")
         n_drop = int((~canon).sum())
@@ -158,6 +226,9 @@ def main():
         names, colors = ["reduced panel"], ["#444444"]
     if a.categories and not no_kl:
         cn, cc = load_categories(a.categories)
+        if qcat_keep is not None:
+            cn = [cn[k - 1] for k in qcat_keep]
+            cc = [cc[k - 1] for k in qcat_keep]
         if len(cn) != n_tr:
             sys.exit("categories file has %d tracks, the table has %d kl_ columns"
                      % (len(cn), n_tr))
@@ -178,6 +249,15 @@ def main():
         mask[keep] = True
         kl = np.where(mask[None, :], kl, -1.0)
     lead = kl.argmax(axis=1)
+    # bins in which every (kept) track is exactly 0 have no lead track
+    nolead = kl.max(axis=1) <= 0
+    if nolead.any():
+        print("%d bins have 0 in every kept track: shown as 'no signal'" % int(nolead.sum()))
+        lead = np.where(nolead, n_tr, lead)
+        names = list(names) + ["no signal"]
+        colors = list(colors) + ["#c8c8c8"]
+        keep = list(keep) + [n_tr]
+        n_tr += 1
 
     pval = df["pval"].to_numpy(dtype=float)
     pmin_pos = pval[pval > 0].min() if (pval > 0).any() else 1e-300
