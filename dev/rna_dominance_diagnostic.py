@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # ----------------------------------------------------------------------
 # File     : dev/rna_dominance_diagnostic.py
-# Version  : 1.6.0
-# Date     : 2026-12-09 (1.6.0: --swap-null = replicate label-swap null
+# Version  : 1.6.1
+# Date     : 2026-12-09 (1.6.1: --swap-null-bed writes the called bins,
+#            output only, no number changes. 1.6.0: --swap-null = replicate label-swap null
 #            with strata for the bin statistic l1 of every variant
 #            (and l1 without cohesin), BH calls, region enrichment;
 #            off by default, everything else unchanged.
@@ -244,7 +245,7 @@ sys.path.insert(0, REPO)
 
 import bigwig_to_qcat as b2q  # noqa: E402  production scorer
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 VARIANTS = ("production", "merge_strands", "nzq", "merge_strands_nzq",
             "log1p_rna", "asinh_auto", "xs_nzq", "xs_match", "xs_match_nzq",
             "indep", "xs_match_indep")
@@ -832,6 +833,22 @@ def swap_null_rows(res, fdr, names_cols, regions, chroms, chrom_of, start_of, en
     return rows
 
 
+def write_swap_calls(path, res, fdr, names_cols, chroms, chrom_of, start_of, end_of):
+    """(1.6.1) BED-like table of the bins called by the swap null (q <= fdr),
+    in genome order. Columns: chrom, start, end, l1, p, q, lead track, sign of
+    the lead track's differential (+ = higher in cond-a)."""
+    tested, p, q, d = res["tested"], res["p"], res["q"], res["d"]
+    sig = np.where(q <= fdr)[0]
+    with open(path, "w") as fh:
+        fh.write("#chrom\tstart\tend\tl1\tp\tq\tlead_track\tlead_sign\n")
+        for k in sig:
+            b = tested[k]
+            j = int(np.argmax(np.abs(d[b])))
+            fh.write("%s\t%d\t%d\t%.6g\t%.6g\t%.6g\t%s\t%s\n"
+                     % (chroms[chrom_of[b]], start_of[b], end_of[b], res["obs"][k],
+                        p[k], q[k], names_cols[j], "+" if d[b, j] > 0 else "-"))
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -871,6 +888,12 @@ def build_parser():
                          "l1 without cohesin, per variant (PREFIX.swapnull.tsv); "
                          "needs exactly two replicates per condition")
     ap.add_argument("--swap-strata", type=int, default=10)
+    ap.add_argument("--swap-null-bed", action="store_true",
+                    help="(1.6.1) with --swap-null: also write the called bins, "
+                         "PREFIX.swapnull_calls.<variant>.<stat>.bed (chrom, start, "
+                         "end, l1, p, q, lead track, sign of the lead track's "
+                         "differential: + = higher in cond-a). Output only; no "
+                         "number of the summary changes")
     ap.add_argument("--fdr", type=float, default=0.05)
     ap.add_argument("--tail-only", action="store_true",
                     help="(1.2.0) write only the raw-signal tail statistics "
@@ -1079,6 +1102,10 @@ def main(argv=None):
                                     chrom_of, start_of, end_of)
                 for r in nr:
                     nrows.append(dict(variant=variant, stat=sname, **r))
+                if args.swap_null_bed:
+                    write_swap_calls("%s.swapnull_calls.%s.%s.bed" % (args.out, variant, sname),
+                                     res, args.fdr, [vn[i] for i in cols], chroms,
+                                     chrom_of, start_of, end_of)
                 a0 = nr[0]
                 text.append("  swap null %-8s tested %d  BH calls (FDR %g) %d  frac p<0.05 %.3f  "
                             "q99 of l1: observed %.3g  swap1 %.3g  swap2 %.3g"
