@@ -9,6 +9,13 @@ compatible qcat.bgz + .tbi index.
 2026-11-13 (K. E. Hayer with Claude, co-created): --bin-size option; the
 number of tracks may be 2 or more (was 4 or more).
 
+2026-12-09 (K. E. Hayer with Claude, co-created): --score-method indep
+(independent-track scoring: every track against its own background) and
+--normalize-method cohort-match (sparsity- and quantile-matched signal from a
+build_cohort_quantile_reference.py --match-sparsity reference). The default
+(composition scoring, --score-method kl) is unchanged; see
+docs/INDEPENDENT_SCORING.md.
+
 USAGE
 -----
     python3 bigwig_to_qcat.py \
@@ -1414,7 +1421,7 @@ def _compute_chrom_cache(chrom, chrom_len, bw_paths, normalize_tracks,
             cohort_ref=cohort_ref,
         )
 
-    P = signals_to_prob(signal_matrix)
+    P = prob_matrix(signal_matrix, cohort_ref)
     raw_clipped = np.clip(signal_matrix, 0.0, None).astype(np.float32)
 
     if bins_override is not None:
@@ -1685,6 +1692,77 @@ def cohort_quantile_normalize_columns(signal_matrix, cohort_ref):
     return normalized
 
 
+def cohort_match_normalize_columns(signal_matrix, cohort_ref):
+    """(2026-12-09, K. E. Hayer with Claude) Sparsity-matched cohort
+    normalisation for the independent-track scoring. cohort_ref is the dict
+    made by load_match_reference() for THIS sample. Per track: values below
+    the sample's threshold are set to 0 (each sample keeps the same number of
+    bins of a track, its highest ones); a kept value v is mapped to its
+    genome-wide quantile in the sample's own grid and from there onto the
+    shared reference. The map depends on the value only, so it is the same on
+    every chromosome and unchanged by a circular shift of the track."""
+    mat = np.clip(signal_matrix, 0.0, None).astype(np.float64)
+    out = np.zeros_like(mat)
+    probs = cohort_ref["ref_probs"]
+    for j in range(mat.shape[1]):
+        if j >= cohort_ref["ref"].shape[0]:
+            sys.exit("ERROR: the cohort-match reference has %d tracks, the sample "
+                     "has more" % cohort_ref["ref"].shape[0])
+        thr = float(cohort_ref["thr"][j])
+        if not np.isfinite(thr):
+            continue                      # track empty in some sample: all 0
+        col = mat[:, j]
+        keep = (col > 0) & (col >= thr)
+        if not keep.any():
+            continue
+        grid = cohort_ref["grid"][j]
+        uq, inv = np.unique(grid, return_inverse=True)
+        pm = np.bincount(inv, weights=probs) / np.bincount(inv)
+        u = np.interp(col[keep], uq, pm)
+        out[keep, j] = np.interp(u, probs, cohort_ref["ref"][j])
+    return out
+
+
+def load_match_reference(npz_path, sample_name, indep=False):
+    """Dict for one sample from build_cohort_quantile_reference.py
+    --match-sparsity: ref_probs, ref (tracks x L), grid (tracks x L), thr
+    (tracks), cofactor (tracks), indep (bool: P = x / (x + cofactor))."""
+    d = np.load(npz_path, allow_pickle=True)
+    if "mode" not in d.files or str(d["mode"]) != "match":
+        sys.exit("ERROR: %s was not built with build_cohort_quantile_reference.py "
+                 "--match-sparsity" % npz_path)
+    names = [str(x) for x in d["sample_names"]]
+    if sample_name not in names:
+        sys.exit("ERROR: sample %r is not in the cohort-match reference %s (has %s). "
+                 "Pass --sample-name as in the sample sheet."
+                 % (sample_name, npz_path, ", ".join(names)))
+    i = names.index(sample_name)
+    return {"ref_probs": np.asarray(d["ref_probs"], dtype=np.float64),
+            "ref": np.asarray(d["ref"], dtype=np.float64),
+            "grid": np.asarray(d["sample_grids"][i], dtype=np.float64),
+            "thr": np.asarray(d["match_thr"][i], dtype=np.float64),
+            "cofactor": np.asarray(d["indep_cofactor"], dtype=np.float64),
+            "indep": bool(indep), "sample": sample_name}
+
+
+def indep_prob(signal_matrix, cofactor):
+    """(2026-12-09) Independent-track 'probability': P = x / (x + c_i), per
+    track, c_i = the track's typical nonzero level. Column i depends only on
+    column i of the signal. No pseudocount: x = 0 gives P = 0."""
+    x = np.clip(np.asarray(signal_matrix, dtype=np.float64), 0.0, None)
+    c = np.asarray(cofactor, dtype=np.float64)
+    c = np.where(c > 0, c, 1.0)[np.newaxis, :x.shape[1]]
+    return x / (x + c)
+
+
+def prob_matrix(signal_matrix, cohort_ref=None):
+    """P for scoring: the composition (signals_to_prob, default) or, when the
+    reference dict says indep, the independent-track P."""
+    if isinstance(cohort_ref, dict) and cohort_ref.get("indep"):
+        return indep_prob(signal_matrix, cohort_ref["cofactor"])
+    return signals_to_prob(signal_matrix)
+
+
 def normalize_signal_matrix(signal_matrix, method="nonzero-quantile",
                             cohort_ref=None):
     """Apply the requested normalization method.
@@ -1692,6 +1770,10 @@ def normalize_signal_matrix(signal_matrix, method="nonzero-quantile",
     method "cohort-quantile" requires cohort_ref (n_states, L); the other
     methods normalize within the sample across its tracks.
     """
+    if method == "cohort-match":
+        if not isinstance(cohort_ref, dict):
+            raise ValueError("cohort-match requires a --match-sparsity reference")
+        return cohort_match_normalize_columns(signal_matrix, cohort_ref)
     if method == "cohort-quantile":
         if cohort_ref is None:
             raise ValueError("cohort-quantile requires a cohort reference")
@@ -1780,6 +1862,19 @@ def kl_scores_per_bin(P, Q, raw_signal_matrix=None, min_signal=MIN_SIGNAL,
     -------
     scores : (num_bins, num_states) float array
     """
+    if score_method == "indep":
+        # (2026-12-09) independent-track score: P_{b,i} = x / (x + c_i) (built
+        # by prob_matrix), Q_i = mean_b P_{b,i}; s = max(P log2(P / Q), 0),
+        # P = 0 gives 0. No composition prior and no low-signal mask: a track
+        # without signal scores 0 by construction and the other tracks do not
+        # enter. The same arithmetic as dev/rna_dominance_diagnostic.py
+        # indep_scores.
+        P = np.asarray(P, dtype=np.float64)
+        Qv = np.asarray(Q, dtype=np.float64)
+        Qb = np.where(Qv > 0, Qv, 1.0)[np.newaxis, :]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            scores = np.where(P > 0, P * np.log2(P / Qb), 0.0)
+        return np.clip(scores, 0.0, None), 0
     if prior_strength and float(prior_strength) > 0.0:
         if prior_source is None:
             raise ValueError("prior_strength > 0 requires prior_source "
@@ -2467,7 +2562,7 @@ def run(bw_paths, out_path, chrom_sizes, chroms=None, regions=None,
                     cohort_ref=cohort_ref,
                 )
 
-            P = signals_to_prob(signal_matrix)
+            P = prob_matrix(signal_matrix, cohort_ref)
             raw_clipped = np.clip(signal_matrix, 0.0, None).astype(np.float32)
             # carry pre-normalization raw_abs so the min_signal floor gates true
             # signal (controlled bin set across normalized/un-normalized runs)
@@ -3261,13 +3356,18 @@ def main():
         ),
     )
     parser.add_argument(
-        "--score-method", choices=["kl", "jsd"], default="kl",
+        "--score-method", choices=["kl", "jsd", "indep"], default="kl",
         help=(
             "Per-bin scoring divergence. 'kl' (default): clamped per-state KL "
             "contribution (unbounded above). 'jsd': bounded Jensen-Shannon "
             "contribution, per-state in [0,1] and per-bin total <= 1, using the "
             "same enrichment-only convention as KL -- a bounded analog of the "
-            "KL score that is more robust to focal/outlier tracks."
+            "KL score that is more robust to focal/outlier tracks. 'indep' "
+            "(2026-12-09): every track is scored against its OWN background, "
+            "P = x / (x + c_i), Q_i = genome mean of P, s = max(P log2(P/Q), 0); "
+            "no composition across tracks, no prior, no low-signal mask. "
+            "Requires --normalize-tracks --normalize-method cohort-match and a "
+            "--cohort-reference built with --match-sparsity."
         ),
     )
     parser.add_argument(
@@ -3293,7 +3393,7 @@ def main():
     )
     parser.add_argument(
         "--normalize-method",
-        choices=["nonzero-quantile", "quantile", "cohort-quantile"],
+        choices=["nonzero-quantile", "quantile", "cohort-quantile", "cohort-match"],
         default="nonzero-quantile",
         help=(
             "Normalization method used with --normalize-tracks. Default: "
@@ -3302,6 +3402,13 @@ def main():
             "cohort-quantile to map each track onto a COHORT-WIDE per-track "
             "reference (requires --cohort-reference), which equalizes "
             "between-sample dynamic-range differences for the same assay."
+        ),
+    )
+    parser.add_argument(
+        "--match-as", default=None, metavar="NAME",
+        help=(
+            "With --normalize-method cohort-match: use the thresholds and value "
+            "grid of sample NAME from the reference (default: --sample-name)."
         ),
     )
     parser.add_argument(
@@ -3514,7 +3621,29 @@ def main():
     # Load the cohort-wide per-track reference once if requested. It is a
     # (n_states, L) array keyed by track-column order, mapped onto each track.
     cohort_ref = None
-    if args.normalize_method == "cohort-quantile":
+    if args.score_method == "indep" and not (
+            args.normalize_tracks and args.normalize_method == "cohort-match"):
+        sys.exit("ERROR: --score-method indep requires --normalize-tracks "
+                 "--normalize-method cohort-match --cohort-reference <npz built "
+                 "with build_cohort_quantile_reference.py --match-sparsity>.")
+    if args.normalize_tracks and args.normalize_method == "cohort-match":
+        if not args.cohort_reference:
+            sys.exit("ERROR: --normalize-method cohort-match requires "
+                     "--cohort-reference <npz>.")
+        if not args.sample_name:
+            sys.exit("ERROR: --normalize-method cohort-match requires --sample-name "
+                     "(the sample's name in the sheet the reference was built from; "
+                     "add --match-as NAME for a permuted copy).")
+        cohort_ref = load_match_reference(
+            args.cohort_reference, args.match_as or args.sample_name,
+            indep=(args.score_method == "indep"))
+        print("  Cohort-match reference: %s (sample %s; cofactors %s)%s"
+              % (args.cohort_reference, cohort_ref["sample"],
+                 ", ".join("%.4g" % c for c in cohort_ref["cofactor"]),
+                 "; independent-track scoring" if cohort_ref["indep"] else ""))
+        if args.prior_strength and float(args.prior_strength) > 0 and cohort_ref["indep"]:
+            print("  NOTE: --prior-strength is not used by --score-method indep.")
+    elif args.normalize_method == "cohort-quantile":
         if not args.cohort_reference:
             sys.exit("ERROR: --normalize-method cohort-quantile requires "
                      "--cohort-reference <npz>.")

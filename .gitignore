@@ -215,3 +215,9 @@ nina.txt
 *.log
 workflow/*tgz
 s7_alpha1/*
+
+# private notes, never tracked
+s5_summary_*.md
+
+# private notes, never tracked
+s5_summary_*.md

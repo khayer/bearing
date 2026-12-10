@@ -320,15 +320,46 @@ rule merge_blacklist:
 COHORT_NORM = bool(config.get("cohort_reference", False))
 COHORT_REF  = out("cohort_quantile_reference.npz")
 
+# ---- scoring mode (2026-12-09, K. E. Hayer with Claude) --------------------
+# score_mode: "composition" (default; unset = every command and provenance
+# digest unchanged) scores the tracks of a bin as one composition. "independent"
+# scores every track against its OWN background (bigwig_to_qcat.py
+# --score-method indep) on signal that is sparsity- and quantile-matched across
+# ALL samples of the sheet (rule cohort_match_reference; --normalize-method
+# cohort-match). In independent mode the composition prior and the low-signal
+# mask are not used, and the differential p-values come from the replicate
+# label-swap null (bearing_swap_pvalue.py; needs exactly two replicates per
+# condition) instead of the circular-shift permutations - no perm jobs.
+SCORE_MODE = str(config.get("score_mode", "composition") or "composition")
+if SCORE_MODE not in ("composition", "independent"):
+    raise ValueError("config score_mode must be 'composition' or 'independent', got %r"
+                     % SCORE_MODE)
+INDEP = SCORE_MODE == "independent"
+MATCH_REF = out("cohort_match_reference.npz")
+NULL_METHOD = str(config.get("null_method", "swap" if INDEP else "permutation"))
+if NULL_METHOD not in ("permutation", "swap"):
+    raise ValueError("config null_method must be 'permutation' or 'swap', got %r"
+                     % NULL_METHOD)
+if INDEP and NULL_METHOD != "swap":
+    raise ValueError("score_mode independent supports null_method swap only "
+                     "(the permutation rules do not carry the cohort-match reference)")
+if INDEP and (COHORT_NORM or config.get("normalize", "")):
+    raise ValueError("score_mode independent sets its own normalisation; remove "
+                     "cohort_reference / normalize from the config")
+if INDEP and bool(config.get("adaptive_binning", False)):
+    raise ValueError("score_mode independent is implemented for the fixed grid only")
+SWAP_STRATA = int(config.get("swap_strata", 10))
+SWAP_CHROMS = str(config.get("swap_chroms", "^chr[0-9]+$"))
+
 # Per-bin scoring divergence: "kl" (default, unbounded clamped-KL) or "jsd"
 # (bounded Jensen-Shannon, per-bin total <= 1). The SAME method is used for the
 # observed scores AND the permutation null so the null matches the observed
 # scale; the differential null inherits it via compare_qcat on the perm qcats.
-SCORE_METHOD = config.get("score_method", "kl")
+SCORE_METHOD = "indep" if INDEP else config.get("score_method", "kl")
 # Composition prior (bigwig_to_qcat.py --prior-strength; 2026-09-28). 0 / unset =
 # off, identical to earlier scoring and provenance digests. Applied identically to
 # observed scoring AND permutation scoring, and checked by score_provenance.
-PRIOR_STRENGTH = float(config.get("prior_strength", 0) or 0)
+PRIOR_STRENGTH = 0.0 if INDEP else float(config.get("prior_strength", 0) or 0)
 PRIOR_FLAG = ("--prior-strength %s" % PRIOR_STRENGTH) if PRIOR_STRENGTH > 0 else ""
 # Fixed-grid bin size in bp (bigwig_to_qcat.py --bin-size; 2026-11-13). 200 /
 # unset = the default grid, identical commands and provenance digests. Applied
@@ -392,7 +423,21 @@ rule cohort_reference:
         "--sheet {input.sheet} --chrom-sizes {CS} --blacklist {input.blacklist} "
         "--categories {CATS} --out {output.ref}"
 
+rule cohort_match_reference:
+    input: sheet=out("samples.bearing.tsv"), blacklist=BL
+    output: ref=MATCH_REF
+    threads: 10
+    resources: mem_mb=96000, runtime=720, cpus_per_task=10
+    benchmark: out("benchmarks", "cohort_match_reference.tsv")
+    shell:
+        "python {BIN}/build_cohort_quantile_reference.py --match-sparsity "
+        "--sheet {input.sheet} --chrom-sizes {CS} --blacklist {input.blacklist} "
+        "--categories {CATS} --jobs {threads} --out {output.ref}"
+
 def _score_norm_flag(wc):
+    if INDEP:
+        return ("--normalize-tracks --normalize-method cohort-match "
+                "--cohort-reference %s" % MATCH_REF)
     # cohort mode overrides the within-sample normalize knob with the
     # cohort-quantile method + the reference path.
     if COHORT_NORM:
@@ -410,7 +455,7 @@ PROV_BINS_BED       = (ADAPTIVE_SEG if ADAPTIVE else "")
 rule score_sample:
     input:
         blacklist=BL,
-        cohort=(COHORT_REF if COHORT_NORM else []),
+        cohort=(MATCH_REF if INDEP else (COHORT_REF if COHORT_NORM else [])),
         seg=_SEG_INPUT
     output: qcat=out("{sample}.qcat.bgz")
     params:
@@ -574,21 +619,52 @@ rule perm_nulls_diff:
 # job). Each job loads one comparison's nulls and is independently restart-safe
 # via the resume guard in run_pvalue_one.sh. The aggregator just gates on all
 # per-comparison outputs.
-rule pvalue_diff_one:
-    input: compare=out("compare.done"), perm_diff=out("perm_diff.done"),
-           prov=out("score_provenance.done")
-    output: stats=out("pvalue", "diff_{comp}.stats.tsv")
-    wildcard_constraints: comp=ALL_PAIRWISE_RE
-    params: n=P["n_perms"], diff_stat=DIFF_STAT
-    threads: 4
-    resources: mem_mb=256000, runtime=600, cpus_per_task=4
-    benchmark: out("benchmarks", "pvalue_diff_one.{comp}.tsv")
-    shell:
-        "export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1; "
-        "bash {BIN}/slurm/run_pvalue_one.sh {OUT}/compare {wildcards.comp} {params.n} "
-        "{OUT}/perm/perm {OUT}/pvalue %s %s %s"
-        % (SCORE_METHOD, ("'%s'" % _PV_MINSIG) if _PV_MINSIG is not None else "''",
-           DIFF_STAT)
+# Replicates per condition in sheet order (swap null: exactly two each).
+COND_SAMPLES = {}
+for _, _r in BEARING_ROWS.iterrows():
+    COND_SAMPLES.setdefault(_r["condition"], []).append(_r["sample"])
+
+def _swap_qcats(side):
+    def f(wc):
+        a, b = wc.comp.split("_vs_")
+        cond = a if side == "a" else b
+        reps = COND_SAMPLES.get(cond, [])
+        if len(reps) != 2:
+            raise ValueError("null_method swap needs exactly two replicates per "
+                             "condition; %s has %d" % (cond, len(reps)))
+        return [out("%s.qcat.bgz" % x) for x in reps]
+    return f
+
+if NULL_METHOD == "swap":
+    rule pvalue_diff_one:
+        input: compare=out("compare.done"), prov=out("score_provenance.done"),
+               a=_swap_qcats("a"), b=_swap_qcats("b")
+        output: stats=out("pvalue", "diff_{comp}.stats.tsv")
+        wildcard_constraints: comp=ALL_PAIRWISE_RE
+        params: strata=SWAP_STRATA, chroms=SWAP_CHROMS
+        resources: mem_mb=48000, runtime=360
+        benchmark: out("benchmarks", "pvalue_diff_one.{comp}.tsv")
+        shell:
+            "python {BIN}/bearing_swap_pvalue.py --a-qcat {input.a} --b-qcat {input.b} "
+            "--out-prefix {OUT}/pvalue/diff_{wildcards.comp} --chrom-sizes {CS} "
+            "--chroms '{params.chroms}' --strata {params.strata} --fdr 0.05 "
+            "--sig-bed {OUT}/pvalue/diff_{wildcards.comp}.sig.bed"
+else:
+    rule pvalue_diff_one:
+        input: compare=out("compare.done"), perm_diff=out("perm_diff.done"),
+               prov=out("score_provenance.done")
+        output: stats=out("pvalue", "diff_{comp}.stats.tsv")
+        wildcard_constraints: comp=ALL_PAIRWISE_RE
+        params: n=P["n_perms"], diff_stat=DIFF_STAT
+        threads: 4
+        resources: mem_mb=256000, runtime=600, cpus_per_task=4
+        benchmark: out("benchmarks", "pvalue_diff_one.{comp}.tsv")
+        shell:
+            "export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1; "
+            "bash {BIN}/slurm/run_pvalue_one.sh {OUT}/compare {wildcards.comp} {params.n} "
+            "{OUT}/perm/perm {OUT}/pvalue %s %s %s"
+            % (SCORE_METHOD, ("'%s'" % _PV_MINSIG) if _PV_MINSIG is not None else "''",
+               DIFF_STAT)
 
 rule pvalue_diff:
     input: expand(out("pvalue", "diff_{comp}.stats.tsv"), comp=ALL_PAIRWISE)

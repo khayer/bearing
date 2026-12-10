@@ -26,9 +26,8 @@ import sys
 import tempfile
 
 import numpy as np
-import pyBigWig
 
-OLD, NEW, REPO = sys.argv[1], sys.argv[2], sys.argv[3]
+OLD = NEW = REPO = None
 CHROM, CLEN, BIN = "chr6", 4_000_000, 200
 NB = CLEN // BIN
 TRACKS = ["ATAC", "RNAp", "RNAm", "CTCF", "Coh", "K27"]
@@ -58,6 +57,8 @@ def replicate(base, seed):
 
 
 def write_set(tmp, tag, mats):
+    import pyBigWig
+
     rows = ["sample\tcondition\treplicate\tout\tbw"]
     for (cond, rep), m in mats.items():
         m = m.copy()
@@ -106,6 +107,10 @@ def get(rows, variant, stat, kind, name):
 
 
 def main():
+    global OLD, NEW, REPO
+    if len(sys.argv) != 4:
+        sys.exit("usage: python test_swap_null.py OLD_1.5.0_SCRIPT NEW_SCRIPT REPO_DIR")
+    OLD, NEW, REPO = sys.argv[1:4]
     ok = True
     with tempfile.TemporaryDirectory() as tmp:
         open(os.path.join(tmp, "sizes"), "w").write("%s\t%d\n" % (CHROM, CLEN))
