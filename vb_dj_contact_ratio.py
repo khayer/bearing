@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # vb_dj_contact_ratio.py
 # Authors: Katharina E. Hayer (Nina) with Claude (Opus 5), co-created
-# Version: 1.0   Date: 2026-12-13
+# Version: 1.1   Date: 2026-12-13 (1.1: raw contact sums per anchor and replicate, and
+#   their totals over replicates, are written too - at capture depth the counts decide
+#   what can be said, and they feed a binomial fit directly)
 # Purpose: the contact side of the V-by-DJ test (proposal Aim 3.2, three-way version).
 #   For every Trbv segment it reports the distance-corrected contact with the DJb1 module
 #   and with the DJb2 module, their log2 ratio, and the spread of that ratio over
@@ -206,8 +208,8 @@ def oe_block(mat, bins_a, bins_b, self_mask_bins):
             exp += e
             used += 1
     if used == 0 or exp <= 0:
-        return float("nan"), 0
-    return obs / exp, used
+        return float("nan"), 0, 0.0
+    return obs / exp, used, obs
 
 
 def main():
@@ -280,8 +282,12 @@ def main():
             sm = int(math.ceil(a.self_mask / float(m.bin_size)))
             bv = m.bins(v["start"], v["end"])
             b1, b2 = m.bins(s1, e1), m.bins(s2, e2)
-            o1, u1 = oe_block(m, bv, b1, sm)
-            o2, u2 = oe_block(m, bv, b2, sm)
+            o1, u1, n1 = oe_block(m, bv, b1, sm)
+            o2, u2, n2 = oe_block(m, bv, b2, sm)
+            r["obs_dj1_" + m.label] = n1
+            r["obs_dj2_" + m.label] = n2
+            r["obs_dj1_total"] = r.get("obs_dj1_total", 0.0) + n1
+            r["obs_dj2_total"] = r.get("obs_dj2_total", 0.0) + n2
             r["oe_dj1_" + m.label] = o1
             r["oe_dj2_" + m.label] = o2
             r["bins_" + m.label] = min(u1, u2)
@@ -305,9 +311,10 @@ def main():
         return str(x)
 
     per_rep = ["%s_%s" % (p, m.label) for m in mats
-               for p in ("oe_dj1", "oe_dj2", "log2ratio", "bins")]
+               for p in ("obs_dj1", "obs_dj2", "oe_dj1", "oe_dj2", "log2ratio", "bins")]
     cols = (["gene", "chrom", "start", "end", "strand", "mid", "dist_dj1", "dist_dj2"]
-            + per_rep + ["log2ratio_mean", "log2ratio_sd", "n_reps_used"])
+            + per_rep + ["obs_dj1_total", "obs_dj2_total", "log2ratio_mean", "log2ratio_sd",
+                         "n_reps_used"])
     with open(a.out + ".per_v.tsv", "w") as fh:
         fh.write("\t".join(cols) + "\n")
         for r in rows:
