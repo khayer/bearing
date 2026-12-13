@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # s29_matching_variants_runsheet_2026-12-13.sh
 # Authors: Katharina E. Hayer (Nina) with Claude (Fable 5.2), co-created
-# Version: 1.0   Date: 2026-12-13
+# Version: 1.1   Date: 2026-12-13 (1.1: snakemake prints the command behind the prefix
+#   "Shell command: " - it is stripped now; the wrapper is looked for in the repo first)
 # Purpose: S29, both variants of the independent-scoring match (see
 #   claude/indep_full_run_readout_2026-12-13.md section 3):
 #     A  matching per CONTRAST (the four samples of a pair), four contrasts with DN
@@ -20,7 +21,7 @@ cd "$REPO/workflow" || echo "STOP: cd failed"
 conda activate bearing 2>/dev/null
 BASE=config/config_results_prior1_n100_l1.generated.yaml
 REF=results_indep_swap
-git log --oneline -1                      # expected f230159
+git log --oneline -1                      # 2a28fa7 or later (f230159 + the S29 files)
 head -3 "$REF"/samples.bearing.tsv | cut -c1-300
 # the builder command exactly as the pipeline runs it (dry run, nothing is executed):
 env -u PYTHONPATH snakemake -s Snakefile --configfile "$BASE" --rerun-triggers mtime -n -p \
@@ -31,12 +32,14 @@ cat $HOME/s29_builder_cmd.txt
 # expected: one line "python <BIN>/build_cohort_quantile_reference.py --match-sparsity
 #   --sheet .../samples.bearing.tsv --chrom-sizes <CS> --blacklist <BL> --categories <CATS>
 #   --jobs 10 --out .../cohort_match_reference.npz". STOP if the file is empty.
-CMD=$(cat $HOME/s29_builder_cmd.txt)
+CMD=$(sed -E 's/^.*Shell command: *//' $HOME/s29_builder_cmd.txt)
+echo "$CMD" | cut -c1-80          # must start with: python /
 BIN=$(echo "$CMD" | sed -E 's#.*python +([^ ]+)/build_cohort_quantile_reference.py.*#\1#')
 CS=$(echo "$CMD" | sed -E 's#.*--chrom-sizes +([^ ]+).*#\1#')
 echo "BIN=$BIN"; echo "CS=$CS"; ls "$BIN"/bearing_swap_pvalue.py "$CS"
-# copy build_match_reference_floor.py (from the chat) to $HOME/ before block 3
-ls -l $HOME/build_match_reference_floor.py
+# the floor wrapper: the copy committed to the repo if there is one, else $HOME
+WRAP=$(ls $REPO/build_match_reference_floor.py $REPO/*/build_match_reference_floor.py $HOME/build_match_reference_floor.py 2>/dev/null | head -1)
+echo "WRAP=$WRAP"                  # STOP if empty
 
 # ---- helper used by A and B: a run folder with sheet and blacklist ----------
 # (same steps as block 1 of indep_full_run_runsheet_2026-12-09.sh)
@@ -104,9 +107,9 @@ done
 FLOORS=0.004,0.003,0.0039,0.02,0.04,0.0075
 D=results_indep_B_floor
 prep $D
-BUILDB=$(echo "$CMD" | sed -E "s#^ *python +[^ ]+#python $HOME/build_match_reference_floor.py $BIN $FLOORS#; s#--sheet +[^ ]+#--sheet $PWD/$D/samples.bearing.tsv#; s#--out +[^ ]+#--out $PWD/$D/cohort_match_reference.npz#")
+BUILDB=$(echo "$CMD" | sed -E "s#^ *python +[^ ]+#python $WRAP $BIN $FLOORS#; s#--sheet +[^ ]+#--sheet $PWD/$D/samples.bearing.tsv#; s#--out +[^ ]+#--out $PWD/$D/cohort_match_reference.npz#")
 echo "$BUILDB"
-# expected: python $HOME/build_match_reference_floor.py <BIN> <FLOORS> --match-sparsity
+# expected: python <WRAP> <BIN> <FLOORS> --match-sparsity
 #   --sheet .../results_indep_B_floor/samples.bearing.tsv ... --out .../results_indep_B_floor/...npz
 sbatch -p defq,dbhiq -c 2 --mem=96G -t 24:00:00 -J s29B_ref -o $D/ref.%j.log --wrap "cd $PWD && $BUILDB"
 # serial scan of ten samples: a few hours. When it is done:
