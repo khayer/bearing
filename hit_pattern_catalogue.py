@@ -2,8 +2,8 @@
 # ---------------------------------------------------------------------------
 # File:     hit_pattern_catalogue.py
 # Authors:  Katharina E. Hayer (Nina) and Claude (co-created)
-# Version:  1.0.0
-# Date:     2026-12-16
+# Version:  1.1.0
+# Date:     2026-12-17
 # Purpose:  Catalogue of pattern types among BEARING differential hits.
 #           (1) Top-N cutouts per LEAD TRACK from all tested bins, sorted by
 #               p-value, plotted whether or not anything is significant.
@@ -14,13 +14,20 @@
 # Input:    <run>/pvalue/diff_A_vs_B.stats.tsv (bearing_pvalue.py --diff).
 #           Every row is a tested bin; a window bin missing from the table
 #           was below the testing floor and is drawn as zero on grey.
-# Needs:    numpy, pandas, matplotlib, scipy; scikit-learn >= 1.3 or the
+# 1.1.0:    optional input signal under each cutout: with --samples-tsv the
+#           BigWig bin means of one replicate per condition are drawn as two
+#           small heat maps (rows = tracks, columns = the window bins). Each
+#           track row is scaled to its maximum over BOTH conditions in that
+#           window, so the two conditions are comparable within a track.
+# Needs:    numpy, pandas, matplotlib, scipy; pyBigWig for the signal rows; scikit-learn >= 1.3 or the
 #           hdbscan package for HDBSCAN (otherwise k-means fallback).
 # ---------------------------------------------------------------------------
 """Pattern catalogue of BEARING differential hits (cutouts + clustering)."""
 
 import argparse
 import math
+import os
+import re
 import sys
 
 import numpy as np
@@ -29,9 +36,11 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
+from matplotlib.colors import LinearSegmentedColormap
+from matplotlib.gridspec import GridSpecFromSubplotSpec
 from matplotlib.patches import Patch
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 DEF_NAMES = "ATAC,RNA+,RNA-,CTCF,Cohesin,H3K27ac"
 DEF_COLORS = "#be92e0,#6495ed,#1a3a8f,#ff2200,#8b0000,#00e676"
 REQUIRED = ["chrom", "start", "end", "bearing_score_tested", "pval",
@@ -66,6 +75,15 @@ def parse_args():
                     help="cluster at most this many regions (lowest p first)")
     ap.add_argument("--max-cluster-pages", type=int, default=30)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--samples-tsv", default="",
+                    help="sample sheet with a 'bw' column (comma-separated "
+                         "BigWigs in panel order); switches the signal rows on")
+    ap.add_argument("--base-dir", default=".",
+                    help="directory the relative BigWig paths resolve against")
+    ap.add_argument("--cond-a", default="", help="first condition (default: "
+                    "from the stats file name diff_A_vs_B)")
+    ap.add_argument("--cond-b", default="")
+    ap.add_argument("--rep", default="1", help="replicate shown (default 1)")
     return ap.parse_args()
 
 
@@ -108,6 +126,56 @@ def window(lut, kl, chrom, anchor, binsize, flank):
             mat[k] = kl[i]
             tested[k] = True
     return mat, tested
+
+
+class Signal(object):
+    """Bin means of the input BigWigs for one replicate of two conditions."""
+
+    def __init__(self, sheet, base_dir, cond_a, cond_b, rep, n_tracks):
+        import pyBigWig
+        tab = pd.read_csv(sheet, sep="\t", comment="#", dtype=str).fillna("")
+        self.labels, self.handles = [], []
+        for cond in (cond_a, cond_b):
+            hit = tab[(tab["condition"] == cond) & (tab["replicate"] == rep)
+                      & (tab["bw"] != "")]
+            if len(hit) != 1:
+                sys.exit("sample sheet: %d rows for condition %s replicate %s"
+                         % (len(hit), cond, rep))
+            paths = [x.strip() for x in hit.iloc[0]["bw"].split(",")]
+            if len(paths) != n_tracks:
+                sys.exit("%s: %d BigWigs, %d tracks expected"
+                         % (hit.iloc[0]["sample"], len(paths), n_tracks))
+            full = [os.path.normpath(os.path.join(base_dir, x)) for x in paths]
+            for f in full:
+                if not os.path.exists(f):
+                    sys.exit("BigWig not found: %s (check --base-dir)" % f)
+            self.labels.append(hit.iloc[0]["sample"])
+            self.handles.append([pyBigWig.open(f) for f in full])
+            print("signal rows, %s: %s" % (hit.iloc[0]["sample"],
+                                           ", ".join(os.path.basename(f)
+                                                     for f in full)))
+
+    def fetch(self, chrom, anchor, binsize, flank):
+        """Two arrays (bins x tracks) of absolute bin means."""
+        start = anchor - flank * binsize
+        n = 2 * flank + 1
+        out = []
+        for handles in self.handles:
+            mat = np.zeros((n, len(handles)))
+            for t, bw in enumerate(handles):
+                size = bw.chroms().get(chrom)
+                if size is None:
+                    continue
+                for k in range(n):
+                    s = start + k * binsize
+                    e = min(s + binsize, size)
+                    if s < 0 or s >= e:
+                        continue
+                    v = bw.stats(chrom, s, e, type="mean", exact=True)[0]
+                    if v is not None and np.isfinite(v):
+                        mat[k, t] = abs(v)
+            out.append(mat)
+        return out
 
 
 def tag_of(pval, is_bh, p_nominal):
@@ -252,18 +320,59 @@ def draw_panel(ax, mat, tested, colors, flank, binsize, title):
         ax.spines[side].set_visible(False)
 
 
-def page(pdf, suptitle, panels, names, colors, flank, binsize, ylabel):
+def draw_signal(ax, sig, vmax, colors, label, show_max):
+    """Heat map: rows = tracks, columns = bins; each row scaled to vmax."""
+    nb, nt = sig.shape
+    for t in range(nt):
+        cmap = LinearSegmentedColormap.from_list("t%d" % t,
+                                                 ["#ffffff", colors[t]])
+        row = (sig[:, t] / vmax[t]) if vmax[t] > 0 else np.zeros(nb)
+        ax.imshow(row[np.newaxis, :], cmap=cmap, vmin=0, vmax=1,
+                  extent=(-0.5, nb - 0.5, t + 0.5, t - 0.5), aspect="auto",
+                  interpolation="none")
+        if show_max:
+            ax.text(nb - 0.35, t, "%.2g" % vmax[t], fontsize=3.5,
+                    va="center", ha="left", clip_on=False)
+    ax.set_xlim(-0.5, nb - 0.5)
+    ax.set_ylim(nt - 0.5, -0.5)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    ax.set_ylabel(label, fontsize=4, rotation=0, ha="right", va="center")
+    for side in ax.spines.values():
+        side.set_linewidth(0.4)
+
+
+def page(pdf, suptitle, panels, names, colors, flank, binsize, ylabel,
+         sig_labels=None):
     ncol = 5
     n = max(len(panels), 1)
     nrow = int(math.ceil(n / float(ncol)))
-    fig, axes = plt.subplots(nrow, ncol, figsize=(11, 2.6 * nrow + 1.3),
-                             squeeze=False)
-    for i, ax in enumerate(axes.ravel()):
+    with_sig = any(len(p) > 3 and p[3] is not None for p in panels)
+    height = (3.7 if with_sig else 2.6) * nrow + 1.3
+    fig, cells = plt.subplots(nrow, ncol, figsize=(11, height), squeeze=False)
+    for i, cell in enumerate(cells.ravel()):
         if i >= len(panels):
-            ax.axis("off")
+            cell.axis("off")
             continue
-        mat, tested, title = panels[i]
+        mat, tested, title = panels[i][:3]
+        sig = panels[i][3] if len(panels[i]) > 3 else None
+        if sig is None:
+            ax = cell
+        else:
+            spec = cell.get_subplotspec()
+            cell.remove()
+            inner = GridSpecFromSubplotSpec(3, 1, subplot_spec=spec,
+                                            height_ratios=[3.0, 1.1, 1.1],
+                                            hspace=0.12)
+            ax = fig.add_subplot(inner[0])
+            vmax = np.maximum(sig[0].max(axis=0), sig[1].max(axis=0))
+            for j in (0, 1):
+                sax = fig.add_subplot(inner[j + 1])
+                draw_signal(sax, sig[j], vmax, colors,
+                            sig_labels[j] if sig_labels else "", j == 0)
         draw_panel(ax, mat, tested, colors, flank, binsize, title)
+        if sig is not None:
+            ax.set_xticklabels([])
         if i % ncol == 0:
             ax.set_ylabel(ylabel, fontsize=6)
     handles = [Patch(color=colors[t], label=names[t])
@@ -272,14 +381,19 @@ def page(pdf, suptitle, panels, names, colors, flank, binsize, ylabel):
     fig.legend(handles=handles, loc="lower center", ncol=len(handles),
                fontsize=6, frameon=False)
     fig.suptitle(suptitle, fontsize=9)
-    fig.text(0.5, 0.045, "x: offset from the anchor bin (bp). Each panel has "
-             "its own y scale.", ha="center", fontsize=6)
+    note = "x: offset from the anchor bin (bp). Each panel has its own y scale."
+    if with_sig:
+        note += (" Heat maps: input signal (bin means) of one replicate per "
+                 "condition; each track row is scaled to its maximum over "
+                 "both conditions (number at the right).")
+    fig.text(0.5, 0.045, note, ha="center", fontsize=5.5)
     fig.tight_layout(rect=(0, 0.07, 1, 0.94))
     pdf.savefig(fig)
     plt.close(fig)
 
 
-def lead_track_report(df, kl, lut, names, colors, binsize, args, label):
+def lead_track_report(df, kl, lut, names, colors, binsize, args, label,
+                      signal=None):
     min_dist = (2 * args.flank + 1) * binsize + args.merge_gap
     out = "%s.lead_track_top%d.pdf" % (args.out_prefix, args.top)
     rows = []
@@ -301,7 +415,9 @@ def lead_track_report(df, kl, lut, names, colors, binsize, args, label):
                 title = "%s:%s\np=%.2g q=%.2g [%s]" % (
                     r["chrom"], format(int(r["start"]), ","), r["pval"],
                     r["pval_adj_bh"], tg)
-                panels.append((mat, tested, title))
+                sig = (signal.fetch(r["chrom"], int(r["start"]), binsize,
+                                    args.flank) if signal else None)
+                panels.append((mat, tested, title, sig))
                 rows.append((nm, rank, r["chrom"], int(r["start"]),
                              int(r["end"]), r["pval"], r["pval_adj_bh"], tg))
             sup = ("%s  |  %s-led bins: %d tested, %d p<%g, %d BH  |  top %d "
@@ -309,7 +425,8 @@ def lead_track_report(df, kl, lut, names, colors, binsize, args, label):
                    % (label, nm, len(sub), n_nom, args.p_nominal, n_bh,
                       len(picked)))
             page(pdf, sup, panels, names, colors, args.flank, binsize,
-                 "per-track differential (+ = first condition higher)")
+                 "per-track differential (+ = first condition higher)",
+                 signal.labels if signal else None)
     tsv = "%s.lead_track_top%d.tsv" % (args.out_prefix, args.top)
     pd.DataFrame(rows, columns=["lead_track", "rank", "chrom", "start", "end",
                                 "pval", "qval", "tag"]).to_csv(
@@ -317,7 +434,8 @@ def lead_track_report(df, kl, lut, names, colors, binsize, args, label):
     print("wrote %s\nwrote %s" % (out, tsv))
 
 
-def cluster_report(df, kl, lut, names, colors, binsize, args, label, setname):
+def cluster_report(df, kl, lut, names, colors, binsize, args, label, setname,
+                   signal=None):
     if setname == "bh":
         mask = df["is_bh"].to_numpy()
         desc = "BH-significant bins (FDR 0.05)"
@@ -413,13 +531,16 @@ def cluster_report(df, kl, lut, names, colors, binsize, args, label, setname):
                 title = "%s:%s (%d bins)\np=%.2g q=%.2g [%s]" % (
                     r["chrom"], format(int(r["anchor_start"]), ","),
                     r["n_bins"], r["min_pval"], r["min_qval"], tg)
-                panels.append((mats[i], tests[i], title))
+                sig = (signal.fetch(r["chrom"], int(r["anchor_start"]),
+                                    binsize, args.flank) if signal else None)
+                panels.append((mats[i], tests[i], title, sig))
             kind, what, share, direction = cls_of[c]
             name = "unassigned (unknown)" if c == 0 else "cluster %d" % c
             page(pdf, "%s  |  %s  |  %s, %s: %s, %d regions  |  top %d by "
                  "p-value" % (label, setname, name, kind, what, len(sub),
                               len(panels)), panels, names, colors, args.flank,
-                 binsize, "per-track differential (+ = first condition higher)")
+                 binsize, "per-track differential (+ = first condition higher)",
+                 signal.labels if signal else None)
     print("wrote %s\nwrote %s.cluster_summary.tsv\nwrote %s.regions.tsv"
           % (out, base, base))
 
@@ -444,12 +565,22 @@ def main():
           % (int(df["is_bh"].sum()), args.p_nominal,
              int((df["pval"] < args.p_nominal).sum())))
     lut = build_lookup(df)
-    lead_track_report(df, kl, lut, names, colors, binsize, args, label)
+    signal = None
+    if args.samples_tsv:
+        m = re.search(r"diff_(.+)_vs_(.+?)\.stats", os.path.basename(args.stats))
+        cond_a = args.cond_a or (m.group(1) if m else "")
+        cond_b = args.cond_b or (m.group(2) if m else "")
+        if not cond_a or not cond_b:
+            sys.exit("pass --cond-a and --cond-b (not readable from the "
+                     "stats file name)")
+        signal = Signal(args.samples_tsv, args.base_dir, cond_a, cond_b,
+                        args.rep, len(names))
+    lead_track_report(df, kl, lut, names, colors, binsize, args, label, signal)
     for setname in [s.strip() for s in args.sets.split(",") if s.strip()]:
         if setname not in ("bh", "nominal"):
             sys.exit("unknown set: %s" % setname)
         cluster_report(df, kl, lut, names, colors, binsize, args, label,
-                       setname)
+                       setname, signal)
 
 
 if __name__ == "__main__":
