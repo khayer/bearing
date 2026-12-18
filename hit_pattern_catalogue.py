@@ -2,8 +2,8 @@
 # ---------------------------------------------------------------------------
 # File:     hit_pattern_catalogue.py
 # Authors:  Katharina E. Hayer (Nina) and Claude (co-created)
-# Version:  1.1.0
-# Date:     2026-12-17
+# Version:  1.3.0
+# Date:     2026-12-18
 # Purpose:  Catalogue of pattern types among BEARING differential hits.
 #           (1) Top-N cutouts per LEAD TRACK from all tested bins, sorted by
 #               p-value, plotted whether or not anything is significant.
@@ -19,12 +19,23 @@
 #           small heat maps (rows = tracks, columns = the window bins). Each
 #           track row is scaled to its maximum over BOTH conditions in that
 #           window, so the two conditions are comparable within a track.
+# 1.2.0:    optional nearest gene from a GTF (--gtf): every cutout title and
+#           every row of the output tables says whether the anchor bin lies
+#           in a gene or how far upstream / downstream of the nearest one
+#           (relative to that gene's strand), plus the signed distance to
+#           its TSS (negative = upstream). Cluster summary gains the share
+#           of regions in a gene and within 1 kb of a TSS.
+# 1.3.0:    with --gtf a gene track is drawn under each cutout, on the same
+#           x axis: gene span as a line with strand arrows, exons as boxes
+#           (up to three genes). If no gene overlaps the window, the row
+#           points to the nearest gene and gives the distance.
 # Needs:    numpy, pandas, matplotlib, scipy; pyBigWig for the signal rows; scikit-learn >= 1.3 or the
 #           hdbscan package for HDBSCAN (otherwise k-means fallback).
 # ---------------------------------------------------------------------------
 """Pattern catalogue of BEARING differential hits (cutouts + clustering)."""
 
 import argparse
+import gzip
 import math
 import os
 import re
@@ -40,7 +51,7 @@ from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.gridspec import GridSpecFromSubplotSpec
 from matplotlib.patches import Patch
 
-VERSION = "1.1.0"
+VERSION = "1.3.0"
 DEF_NAMES = "ATAC,RNA+,RNA-,CTCF,Cohesin,H3K27ac"
 DEF_COLORS = "#be92e0,#6495ed,#1a3a8f,#ff2200,#8b0000,#00e676"
 REQUIRED = ["chrom", "start", "end", "bearing_score_tested", "pval",
@@ -84,6 +95,11 @@ def parse_args():
                     "from the stats file name diff_A_vs_B)")
     ap.add_argument("--cond-b", default="")
     ap.add_argument("--rep", default="1", help="replicate shown (default 1)")
+    ap.add_argument("--gtf", default="", help="GTF for the nearest-gene "
+                    "annotation (plain or .gz)")
+    ap.add_argument("--gtf-biotypes", default="",
+                    help="comma list of gene types to keep, e.g. "
+                         "protein_coding (default: all genes)")
     return ap.parse_args()
 
 
@@ -126,6 +142,119 @@ def window(lut, kl, chrom, anchor, binsize, flank):
             mat[k] = kl[i]
             tested[k] = True
     return mat, tested
+
+
+def fmt_bp(x):
+    x = abs(float(x))
+    if x < 1000:
+        return "%d bp" % x
+    if x < 1e6:
+        return "%.1f kb" % (x / 1e3)
+    return "%.2f Mb" % (x / 1e6)
+
+
+class Genes(object):
+    """Gene spans from a GTF; nearest gene to a position."""
+
+    RE_ID = re.compile(r'gene_id "([^"]+)"')
+    RE_NAME = re.compile(r'gene_name "([^"]+)"')
+    RE_TYPE = re.compile(r'gene_(?:bio)?type "([^"]+)"')
+    COLS = ["gene", "gene_strand", "gene_relation", "gene_distance_bp",
+            "tss_distance_bp"]
+
+    def __init__(self, path, biotypes):
+        keep = set(x.strip() for x in biotypes.split(",") if x.strip())
+        agg = {}
+        op = gzip.open if path.endswith(".gz") else open
+        with op(path, "rt") as fh:
+            for line in fh:
+                if line.startswith("#"):
+                    continue
+                f = line.rstrip("\n").split("\t", 8)
+                if len(f) < 9 or f[2] not in ("gene", "transcript", "exon"):
+                    continue
+                m = self.RE_ID.search(f[8])
+                if not m or f[6] not in ("+", "-"):
+                    continue
+                gid = m.group(1)
+                s, e = int(f[3]) - 1, int(f[4])
+                g = agg.get(gid)
+                if g is None:
+                    nm = self.RE_NAME.search(f[8])
+                    tp = self.RE_TYPE.search(f[8])
+                    g = [f[0], s, e, f[6], nm.group(1) if nm else gid,
+                         tp.group(1) if tp else "", set()]
+                    agg[gid] = g
+                else:
+                    if s < g[1]:
+                        g[1] = s
+                    if e > g[2]:
+                        g[2] = e
+                if f[2] == "exon":
+                    g[6].add((s, e))
+        per = {}
+        n = 0
+        for g in agg.values():
+            if keep and g[5] not in keep:
+                continue
+            per.setdefault(g[0], []).append(g)
+            n += 1
+        self.by = {}
+        for chrom, gs in per.items():
+            st = np.array([g[1] for g in gs])
+            en = np.array([g[2] for g in gs])
+            sg = np.array([1 if g[3] == "+" else -1 for g in gs])
+            tss = np.where(sg > 0, st, en - 1)
+            self.by[chrom] = (st, en, sg, tss, [g[4] for g in gs],
+                              [sorted(g[6]) for g in gs])
+        print("genes from %s: %d%s" % (os.path.basename(path), n,
+              " (types: %s)" % ",".join(sorted(keep)) if keep else ""))
+        if n == 0:
+            sys.exit("no genes read from the GTF")
+
+    def nearest(self, chrom, pos):
+        """(name, strand, relation, distance to the gene, signed TSS distance)."""
+        a = self.by.get(chrom)
+        if a is None:
+            return ("", "", "no_gene_on_chrom", float("nan"), float("nan"))
+        st, en, sg, tss, names = a[:5]
+        inside = np.flatnonzero((st <= pos) & (pos < en))
+        if len(inside):
+            i = inside[np.argmin(np.abs(pos - tss[inside]))]
+            rel, dist = "in_gene", 0
+        else:
+            gap = np.where(pos < st, st - pos, pos - en + 1)
+            i = int(np.argmin(gap))
+            dist = int(gap[i])
+            left = pos < st[i]
+            rel = "upstream" if (left == (sg[i] > 0)) else "downstream"
+        return (names[i], "+" if sg[i] > 0 else "-", rel, dist,
+                int((pos - tss[i]) * sg[i]))
+
+    def in_window(self, chrom, start, end, limit=3):
+        """Genes overlapping [start, end): (list of gene tuples, n hidden)."""
+        a = self.by.get(chrom)
+        if a is None:
+            return [], 0
+        st, en, sg, tss, names, exons = a
+        hit = np.flatnonzero((st < end) & (en > start))
+        mid = (start + end) // 2
+        hit = hit[np.argsort(np.abs(tss[hit] - mid))]
+        out = []
+        for i in hit[:limit]:
+            ex = [(s, e) for s, e in exons[i] if s < end and e > start]
+            out.append((names[i], "+" if sg[i] > 0 else "-", int(st[i]),
+                        int(en[i]), ex))
+        return out, max(len(hit) - limit, 0)
+
+    @staticmethod
+    def label(hit):
+        name, strand, rel, dist, tssd = hit
+        if not name:
+            return "no gene on this chromosome"
+        if rel == "in_gene":
+            return "in %s (%s), %s from TSS" % (name, strand, fmt_bp(tssd))
+        return "%s %s of %s (%s)" % (fmt_bp(dist), rel, name, strand)
 
 
 class Signal(object):
@@ -315,7 +444,7 @@ def draw_panel(ax, mat, tested, colors, flank, binsize, title):
     ax.set_xticklabels(["%d" % (o * binsize) for o in x], fontsize=5,
                        rotation=90)
     ax.tick_params(axis="y", labelsize=5)
-    ax.set_title(title, fontsize=6)
+    ax.set_title(title, fontsize=5.5)
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
 
@@ -342,37 +471,104 @@ def draw_signal(ax, sig, vmax, colors, label, show_max):
         side.set_linewidth(0.4)
 
 
+def draw_genes(ax, track, anchor, binsize, flank):
+    """Gene models on the bar axis scale (x = bin offset)."""
+    genes, hidden, hit = track
+    lo, hi = -flank - 0.5, flank + 0.5
+
+    def to_x(pos):
+        return (pos - anchor) / float(binsize) - 0.5
+
+    ax.set_xlim(lo, hi)
+    ax.set_ylim(0, 1)
+    ax.set_yticks([])
+    for side in ("top", "right", "left"):
+        ax.spines[side].set_visible(False)
+    if not genes:
+        name, strand, rel, dist, tssd = hit
+        if name:
+            left = (rel == "upstream") == (strand == "-")
+            txt = ("<- %s (%s) %s" if left else "%s (%s) %s ->") % (
+                name, strand, fmt_bp(dist))
+            ax.text(lo + 0.1 if left else hi - 0.1, 0.5, txt, fontsize=4.5,
+                    ha="left" if left else "right", va="center",
+                    fontstyle="italic", color="#444444")
+        return
+    n = len(genes)
+    for k, (name, strand, gs, ge, exons) in enumerate(genes):
+        y = 1.0 - (k + 0.5) / float(n)
+        x0, x1 = max(to_x(gs), lo), min(to_x(ge), hi)
+        ax.plot([x0, x1], [y, y], color="#333333", linewidth=0.6, zorder=1)
+        marks = np.arange(np.ceil(x0 + 0.25), x1 - 0.2, 1.0)
+        if len(marks):
+            ax.plot(marks, [y] * len(marks), linestyle="none",
+                    marker=">" if strand == "+" else "<", markersize=2.2,
+                    color="#333333", zorder=2)
+        h = 0.55 / n
+        for s, e in exons:
+            a, b = max(to_x(s), lo), min(to_x(e), hi)
+            ax.add_patch(plt.Rectangle((a, y - h / 2), max(b - a, 0.03), h,
+                                       color="#333333", zorder=3))
+        ax.text(lo + 0.05, y + h / 2 + 0.02, "%s (%s)" % (name, strand),
+                fontsize=4, ha="left", va="bottom", fontstyle="italic")
+    if hidden:
+        ax.text(hi, 0.02, "+%d more" % hidden, fontsize=3.5, ha="right",
+                va="bottom")
+
+
 def page(pdf, suptitle, panels, names, colors, flank, binsize, ylabel,
          sig_labels=None):
+    """panels: (mat, tested, title[, signal[, gene track, anchor]])."""
     ncol = 5
     n = max(len(panels), 1)
     nrow = int(math.ceil(n / float(ncol)))
     with_sig = any(len(p) > 3 and p[3] is not None for p in panels)
-    height = (3.7 if with_sig else 2.6) * nrow + 1.3
+    with_gene = any(len(p) > 4 and p[4] is not None for p in panels)
+    height = (2.6 + (1.1 if with_sig else 0) + (0.5 if with_gene else 0)) \
+        * nrow + 1.3
     fig, cells = plt.subplots(nrow, ncol, figsize=(11, height), squeeze=False)
+    xt = np.arange(-flank, flank + 1)
     for i, cell in enumerate(cells.ravel()):
         if i >= len(panels):
             cell.axis("off")
             continue
         mat, tested, title = panels[i][:3]
         sig = panels[i][3] if len(panels[i]) > 3 else None
-        if sig is None:
+        track = panels[i][4] if len(panels[i]) > 4 else None
+        if sig is None and track is None:
             ax = cell
+            bottom = ax
         else:
             spec = cell.get_subplotspec()
             cell.remove()
-            inner = GridSpecFromSubplotSpec(3, 1, subplot_spec=spec,
-                                            height_ratios=[3.0, 1.1, 1.1],
-                                            hspace=0.12)
+            ratios = [3.0] + ([1.1, 1.1] if sig is not None else []) \
+                + ([0.7] if track is not None else [])
+            inner = GridSpecFromSubplotSpec(len(ratios), 1, subplot_spec=spec,
+                                            height_ratios=ratios, hspace=0.12)
             ax = fig.add_subplot(inner[0])
-            vmax = np.maximum(sig[0].max(axis=0), sig[1].max(axis=0))
-            for j in (0, 1):
-                sax = fig.add_subplot(inner[j + 1])
-                draw_signal(sax, sig[j], vmax, colors,
-                            sig_labels[j] if sig_labels else "", j == 0)
+            bottom = ax
+            row = 1
+            if sig is not None:
+                vmax = np.maximum(sig[0].max(axis=0), sig[1].max(axis=0))
+                for j in (0, 1):
+                    sax = fig.add_subplot(inner[row])
+                    draw_signal(sax, sig[j], vmax, colors,
+                                sig_labels[j] if sig_labels else "", j == 0)
+                    row += 1
+                bottom = None
+            if track is not None:
+                gax = fig.add_subplot(inner[row])
+                draw_genes(gax, track, panels[i][5], binsize, flank)
+                bottom = gax
         draw_panel(ax, mat, tested, colors, flank, binsize, title)
-        if sig is not None:
+        ax.set_xlim(-flank - 0.5, flank + 0.5)
+        if bottom is not ax:
             ax.set_xticklabels([])
+            if bottom is not None:
+                bottom.set_xticks(xt)
+                bottom.set_xticklabels(["%d" % (o * binsize) for o in xt],
+                                       fontsize=5, rotation=90)
+                bottom.tick_params(axis="x", length=2)
         if i % ncol == 0:
             ax.set_ylabel(ylabel, fontsize=6)
     handles = [Patch(color=colors[t], label=names[t])
@@ -386,6 +582,8 @@ def page(pdf, suptitle, panels, names, colors, flank, binsize, ylabel,
         note += (" Heat maps: input signal (bin means) of one replicate per "
                  "condition; each track row is scaled to its maximum over "
                  "both conditions (number at the right).")
+    if with_gene:
+        note += " Bottom row: genes in the window (boxes = exons)."
     fig.text(0.5, 0.045, note, ha="center", fontsize=5.5)
     fig.tight_layout(rect=(0, 0.07, 1, 0.94))
     pdf.savefig(fig)
@@ -393,7 +591,7 @@ def page(pdf, suptitle, panels, names, colors, flank, binsize, ylabel,
 
 
 def lead_track_report(df, kl, lut, names, colors, binsize, args, label,
-                      signal=None):
+                      signal=None, genes=None):
     min_dist = (2 * args.flank + 1) * binsize + args.merge_gap
     out = "%s.lead_track_top%d.pdf" % (args.out_prefix, args.top)
     rows = []
@@ -415,11 +613,23 @@ def lead_track_report(df, kl, lut, names, colors, binsize, args, label,
                 title = "%s:%s\np=%.2g q=%.2g [%s]" % (
                     r["chrom"], format(int(r["start"]), ","), r["pval"],
                     r["pval_adj_bh"], tg)
+                ghit = ()
+                track = None
+                if genes:
+                    ghit = genes.nearest(r["chrom"],
+                                         int(r["start"]) + binsize // 2)
+                    title += "\n" + Genes.label(ghit)
+                    w0 = int(r["start"]) - args.flank * binsize
+                    gl, hid = genes.in_window(
+                        r["chrom"], w0, w0 + (2 * args.flank + 1) * binsize)
+                    track = (gl, hid, ghit)
                 sig = (signal.fetch(r["chrom"], int(r["start"]), binsize,
                                     args.flank) if signal else None)
-                panels.append((mat, tested, title, sig))
+                panels.append((mat, tested, title, sig, track,
+                               int(r["start"])))
                 rows.append((nm, rank, r["chrom"], int(r["start"]),
-                             int(r["end"]), r["pval"], r["pval_adj_bh"], tg))
+                             int(r["end"]), r["pval"], r["pval_adj_bh"], tg)
+                            + tuple(ghit))
             sup = ("%s  |  %s-led bins: %d tested, %d p<%g, %d BH  |  top %d "
                    "by p-value (shown regardless of significance)"
                    % (label, nm, len(sub), n_nom, args.p_nominal, n_bh,
@@ -428,14 +638,14 @@ def lead_track_report(df, kl, lut, names, colors, binsize, args, label,
                  "per-track differential (+ = first condition higher)",
                  signal.labels if signal else None)
     tsv = "%s.lead_track_top%d.tsv" % (args.out_prefix, args.top)
-    pd.DataFrame(rows, columns=["lead_track", "rank", "chrom", "start", "end",
-                                "pval", "qval", "tag"]).to_csv(
-        tsv, sep="\t", index=False)
+    cols = ["lead_track", "rank", "chrom", "start", "end", "pval", "qval",
+            "tag"] + (Genes.COLS if genes else [])
+    pd.DataFrame(rows, columns=cols).to_csv(tsv, sep="\t", index=False)
     print("wrote %s\nwrote %s" % (out, tsv))
 
 
 def cluster_report(df, kl, lut, names, colors, binsize, args, label, setname,
-                   signal=None):
+                   signal=None, genes=None):
     if setname == "bh":
         mask = df["is_bh"].to_numpy()
         desc = "BH-significant bins (FDR 0.05)"
@@ -489,6 +699,18 @@ def cluster_report(df, kl, lut, names, colors, binsize, args, label, setname,
         "n_regions_with_BH_bin", "top_share", "best_p"])
     reg["class"] = [cls_of[c][0] for c in lab]
     reg["lead_track"] = [names[t] for t in reg["lead"]]
+    if genes:
+        hits = [genes.nearest(c, int(a) + binsize // 2)
+                for c, a in zip(reg["chrom"], reg["anchor_start"])]
+        for k, col in enumerate(Genes.COLS):
+            reg[col] = [h[k] for h in hits]
+        ing, near = [], []
+        for c in summ["cluster"]:
+            sub = reg[reg["cluster"] == c]
+            ing.append(100.0 * (sub["gene_relation"] == "in_gene").mean())
+            near.append(100.0 * (sub["tss_distance_bp"].abs() <= 1000).mean())
+        summ["pct_in_gene"] = np.round(ing, 1)
+        summ["pct_within_1kb_of_TSS"] = np.round(near, 1)
     total = float(len(reg))
     rna_like = summ[(summ["class"] == "single-track")
                     & (summ["tracks"] == "RNA")]["n_regions"].sum()
@@ -531,9 +753,18 @@ def cluster_report(df, kl, lut, names, colors, binsize, args, label, setname,
                 title = "%s:%s (%d bins)\np=%.2g q=%.2g [%s]" % (
                     r["chrom"], format(int(r["anchor_start"]), ","),
                     r["n_bins"], r["min_pval"], r["min_qval"], tg)
+                track = None
+                if genes:
+                    ghit = tuple(r[c] for c in Genes.COLS)
+                    title += "\n" + Genes.label(ghit)
+                    w0 = int(r["anchor_start"]) - args.flank * binsize
+                    gl, hid = genes.in_window(
+                        r["chrom"], w0, w0 + (2 * args.flank + 1) * binsize)
+                    track = (gl, hid, ghit)
                 sig = (signal.fetch(r["chrom"], int(r["anchor_start"]),
                                     binsize, args.flank) if signal else None)
-                panels.append((mats[i], tests[i], title, sig))
+                panels.append((mats[i], tests[i], title, sig, track,
+                               int(r["anchor_start"])))
             kind, what, share, direction = cls_of[c]
             name = "unassigned (unknown)" if c == 0 else "cluster %d" % c
             page(pdf, "%s  |  %s  |  %s, %s: %s, %d regions  |  top %d by "
@@ -575,12 +806,14 @@ def main():
                      "stats file name)")
         signal = Signal(args.samples_tsv, args.base_dir, cond_a, cond_b,
                         args.rep, len(names))
-    lead_track_report(df, kl, lut, names, colors, binsize, args, label, signal)
+    genes = Genes(args.gtf, args.gtf_biotypes) if args.gtf else None
+    lead_track_report(df, kl, lut, names, colors, binsize, args, label, signal,
+                      genes)
     for setname in [s.strip() for s in args.sets.split(",") if s.strip()]:
         if setname not in ("bh", "nominal"):
             sys.exit("unknown set: %s" % setname)
         cluster_report(df, kl, lut, names, colors, binsize, args, label,
-                       setname, signal)
+                       setname, signal, genes)
 
 
 if __name__ == "__main__":
