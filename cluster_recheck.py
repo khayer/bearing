@@ -2,8 +2,8 @@
 # ---------------------------------------------------------------------------
 # File:     cluster_recheck.py
 # Authors:  Katharina E. Hayer (Nina) and Claude (co-created)
-# Version:  1.0.0
-# Date:     2026-12-17
+# Version:  1.1.0
+# Date:     2026-12-18
 # Purpose:  Take the clustered regions of one comparison (output of
 #           hit_pattern_catalogue.py) and ask what the SAME bins do in other
 #           comparisons. Use: is a cluster found in DN vs 3T3 also there in
@@ -17,6 +17,9 @@
 # Input:    --regions  <prefix>.<set>.regions.tsv
 #           --orig     the stats.tsv the regions came from
 #           --other    LABEL=stats.tsv (repeat)
+# 1.1.0:    also reads the independent-scoring tables (kl_<track name>
+#           columns, about ten million rows); track names are then taken
+#           from the --orig table. Less memory.
 # Needs:    numpy, pandas.
 # ---------------------------------------------------------------------------
 """Re-examine clustered regions in other comparisons."""
@@ -27,44 +30,60 @@ import sys
 import numpy as np
 import pandas as pd
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 DEF_NAMES = "ATAC,RNA+,RNA-,CTCF,Cohesin,H3K27ac"
 
 
+def kl_columns(head):
+    kl_cols = [c for c in head if c.startswith("kl_")]
+    if all(c[3:].isdigit() for c in kl_cols):
+        return sorted(kl_cols, key=lambda c: int(c[3:])), None
+    return kl_cols, [c[3:] for c in kl_cols]
+
+
 def load(path, n_tracks):
-    df = pd.read_csv(path, sep="\t", dtype={"chrom": str})
-    kl_cols = sorted([c for c in df.columns if c.startswith("kl_")],
-                     key=lambda c: int(c.split("_")[1]))
-    if len(kl_cols) != n_tracks:
+    head = list(pd.read_csv(path, sep="\t", nrows=0).columns)
+    kl_cols, _ = kl_columns(head)
+    if n_tracks and len(kl_cols) != n_tracks:
         sys.exit("%s: %d kl_ columns, expected %d" % (path, len(kl_cols),
                                                       n_tracks))
-    kl = df[kl_cols].to_numpy(dtype=float)
+    sig_col = [c for c in head if c.startswith("significant_fdr")][0]
+    dtypes = {c: "float32" for c in kl_cols}
+    dtypes["chrom"] = "category"
+    df = pd.read_csv(path, sep="\t", dtype=dtypes,
+                     usecols=["chrom", "start", "end", "pval", sig_col]
+                     + kl_cols)
+    kl = df[kl_cols].to_numpy(dtype=np.float32)
     kl[~np.isfinite(kl)] = 0.0
-    sig = df["significant_fdr0.05"].astype(str).str.strip().str.lower()
+    sig = df[sig_col].astype(str).str.strip().str.lower()
     bh = sig.isin(["1", "1.0", "true", "yes"]).to_numpy()
     pv = df["pval"].to_numpy(dtype=float)
+    starts = df["start"].to_numpy()
     lut = {}
-    for chrom, sub in df.groupby("chrom", sort=False):
-        lut[chrom] = dict(zip(sub["start"].to_numpy().tolist(),
-                              sub.index.to_numpy().tolist()))
-    binsize = int(np.median(df["end"].to_numpy() - df["start"].to_numpy()))
+    for chrom, idx in df.groupby("chrom", sort=False,
+                                 observed=True).indices.items():
+        s = starts[idx]
+        order = np.argsort(s, kind="stable")
+        lut[str(chrom)] = (s[order], idx[order])
+    binsize = int(np.median(df["end"].to_numpy()[:100000]
+                            - starts[:100000]))
     return {"kl": kl, "bh": bh, "pv": pv, "lut": lut, "bin": binsize,
             "n": len(df)}
 
 
 def window_stats(tab, chrom, anchor, flank, focus):
     """focus value, any bin tested, min p, any BH over the window."""
-    d = tab["lut"].get(chrom, {})
-    val, tested, minp, anybh = 0.0, False, 1.0, False
-    for off in range(-flank, flank + 1):
-        i = d.get(anchor + off * tab["bin"])
-        if i is None:
-            continue
-        tested = True
-        val += tab["kl"][i, focus].sum()
-        minp = min(minp, tab["pv"][i])
-        anybh = anybh or bool(tab["bh"][i])
-    return val, tested, minp, anybh
+    d = tab["lut"].get(str(chrom))
+    if d is None:
+        return 0.0, False, 1.0, False
+    pos = anchor + np.arange(-flank, flank + 1) * tab["bin"]
+    j = np.minimum(np.searchsorted(d[0], pos), len(d[0]) - 1)
+    ok = d[0][j] == pos
+    if not ok.any():
+        return 0.0, False, 1.0, False
+    rows = d[1][j[ok]]
+    return (float(tab["kl"][rows][:, focus].sum()), True,
+            float(tab["pv"][rows].min()), bool(tab["bh"][rows].any()))
 
 
 def main():
@@ -79,8 +98,9 @@ def main():
     ap.add_argument("--out", required=True, help="output TSV (per region)")
     args = ap.parse_args()
 
-    names = [s.strip() for s in args.names.split(",")]
     print("cluster_recheck.py %s" % VERSION)
+    head = list(pd.read_csv(args.orig, sep="\t", nrows=0).columns)
+    names = kl_columns(head)[1] or [s.strip() for s in args.names.split(",")]
     reg = pd.read_csv(args.regions, sep="\t", dtype={"chrom": str})
     for c in ("chrom", "anchor_start", "cluster", "lead_track"):
         if c not in reg.columns:

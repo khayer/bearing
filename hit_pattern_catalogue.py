@@ -2,7 +2,7 @@
 # ---------------------------------------------------------------------------
 # File:     hit_pattern_catalogue.py
 # Authors:  Katharina E. Hayer (Nina) and Claude (co-created)
-# Version:  1.3.0
+# Version:  1.4.0
 # Date:     2026-12-18
 # Purpose:  Catalogue of pattern types among BEARING differential hits.
 #           (1) Top-N cutouts per LEAD TRACK from all tested bins, sorted by
@@ -29,6 +29,12 @@
 #           x axis: gene span as a line with strand arrows, exons as boxes
 #           (up to three genes). If no gene overlaps the window, the row
 #           points to the nearest gene and gives the distance.
+# 1.4.0:    reads the stats tables of the independent-scoring runs as well
+#           (bearing_swap_pvalue.py: columns kl_<track name>, every bin
+#           tested, about ten million rows): track names are taken from the
+#           column names, the table is read with less memory, and
+#           --cap-mode random draws the capped regions at random, which is
+#           the better choice when many p-values are tied.
 # Needs:    numpy, pandas, matplotlib, scipy; pyBigWig for the signal rows; scikit-learn >= 1.3 or the
 #           hdbscan package for HDBSCAN (otherwise k-means fallback).
 # ---------------------------------------------------------------------------
@@ -51,11 +57,11 @@ from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.gridspec import GridSpecFromSubplotSpec
 from matplotlib.patches import Patch
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 DEF_NAMES = "ATAC,RNA+,RNA-,CTCF,Cohesin,H3K27ac"
 DEF_COLORS = "#be92e0,#6495ed,#1a3a8f,#ff2200,#8b0000,#00e676"
 REQUIRED = ["chrom", "start", "end", "bearing_score_tested", "pval",
-            "pval_adj_bh", "significant_fdr0.05"]
+            "pval_adj_bh"]
 
 
 def parse_args():
@@ -84,6 +90,9 @@ def parse_args():
                     help="share of one track for a single-track cluster")
     ap.add_argument("--max-regions", type=int, default=20000,
                     help="cluster at most this many regions (lowest p first)")
+    ap.add_argument("--cap-mode", default="lowest_p",
+                    choices=["lowest_p", "random"],
+                    help="which regions to keep above --max-regions")
     ap.add_argument("--max-cluster-pages", type=int, default=30)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--samples-tsv", default="",
@@ -103,30 +112,46 @@ def parse_args():
     return ap.parse_args()
 
 
-def load_stats(path, names):
-    df = pd.read_csv(path, sep="\t", dtype={"chrom": str})
-    miss = [c for c in REQUIRED if c not in df.columns]
-    if miss:
-        sys.exit("stats table lacks columns: %s" % ", ".join(miss))
-    kl_cols = sorted([c for c in df.columns if c.startswith("kl_")],
-                     key=lambda c: int(c.split("_")[1]))
-    if len(kl_cols) != len(names):
-        sys.exit("%d kl_ columns but %d track names; pass --names"
-                 % (len(kl_cols), len(names)))
+def load_stats(path, names_arg):
+    head = list(pd.read_csv(path, sep="\t", nrows=0).columns)
+    miss = [c for c in REQUIRED if c not in head]
+    sig_cols = [c for c in head if c.startswith("significant_fdr")]
+    if miss or not sig_cols:
+        sys.exit("stats table lacks columns: %s"
+                 % ", ".join(miss + ([] if sig_cols else ["significant_fdr*"])))
+    kl_cols = [c for c in head if c.startswith("kl_")]
+    if all(c[3:].isdigit() for c in kl_cols):
+        kl_cols = sorted(kl_cols, key=lambda c: int(c[3:]))
+        names = [x.strip() for x in names_arg.split(",")]
+        if len(kl_cols) != len(names):
+            sys.exit("%d kl_ columns but %d track names; pass --names"
+                     % (len(kl_cols), len(names)))
+    else:
+        names = [c[3:] for c in kl_cols]
+        print("track names from the table: %s" % ", ".join(names))
+    dtypes = {c: "float32" for c in kl_cols}
+    dtypes["chrom"] = "category"
+    df = pd.read_csv(path, sep="\t", usecols=REQUIRED + sig_cols[:1] + kl_cols,
+                     dtype=dtypes)
     df = df.reset_index(drop=True)
-    sig = df["significant_fdr0.05"].astype(str).str.strip().str.lower()
+    sig = df[sig_cols[0]].astype(str).str.strip().str.lower()
     df["is_bh"] = sig.isin(["1", "1.0", "true", "yes"])
-    kl = df[kl_cols].to_numpy(dtype=float)
+    kl = df[kl_cols].to_numpy(dtype=np.float32)
     kl[~np.isfinite(kl)] = 0.0
-    df["lead"] = np.argmax(np.abs(kl), axis=1)
-    return df, kl
+    df = df.drop(columns=kl_cols + sig_cols[:1])
+    df["lead"] = np.argmax(np.abs(kl), axis=1).astype(np.int8)
+    return df, kl, names
 
 
 def build_lookup(df):
+    """chrom -> (sorted bin starts, row index in the same order)."""
     lut = {}
-    for chrom, sub in df.groupby("chrom", sort=False):
-        lut[chrom] = dict(zip(sub["start"].to_numpy().tolist(),
-                              sub.index.to_numpy().tolist()))
+    starts = df["start"].to_numpy()
+    groups = df.groupby("chrom", sort=False, observed=True).indices
+    for chrom, idx in groups.items():
+        s = starts[idx]
+        order = np.argsort(s, kind="stable")
+        lut[str(chrom)] = (s[order], idx[order])
     return lut
 
 
@@ -135,12 +160,13 @@ def window(lut, kl, chrom, anchor, binsize, flank):
     n = 2 * flank + 1
     mat = np.zeros((n, kl.shape[1]))
     tested = np.zeros(n, dtype=bool)
-    d = lut.get(chrom, {})
-    for k, off in enumerate(range(-flank, flank + 1)):
-        i = d.get(anchor + off * binsize)
-        if i is not None:
-            mat[k] = kl[i]
-            tested[k] = True
+    d = lut.get(str(chrom))
+    if d is None:
+        return mat, tested
+    pos = anchor + np.arange(-flank, flank + 1) * binsize
+    j = np.minimum(np.searchsorted(d[0], pos), len(d[0]) - 1)
+    tested = d[0][j] == pos
+    mat[tested] = kl[d[1][j[tested]]]
     return mat, tested
 
 
@@ -345,6 +371,7 @@ def merge_regions(df, kl, mask, merge_gap):
     brk = (chrom[1:] != chrom[:-1]) | ((start[1:] - end[:-1]) >= merge_gap)
     rid = np.concatenate([[0], np.cumsum(brk)])
     sel = sel.assign(rid=rid)
+    sel["chrom"] = sel["chrom"].astype(str)
     g = sel.groupby("rid", sort=True)
     reg = pd.DataFrame({
         "chrom": g["chrom"].first(),
@@ -361,6 +388,7 @@ def merge_regions(df, kl, mask, merge_gap):
     np.add.at(absum, rid, np.abs(kl[sel.index.to_numpy()]))
     reg["lead"] = np.argmax(absum, axis=1)
     reg["anchor_start"] = df.loc[reg["anchor_row"], "start"].to_numpy()
+    reg["chrom"] = reg["chrom"].astype(str)
     return reg.reset_index(drop=True)
 
 
@@ -660,11 +688,16 @@ def cluster_report(df, kl, lut, names, colors, binsize, args, label, setname,
         print("no hits in this set; nothing to cluster.")
         return
     if len(reg) > args.max_regions:
-        reg = reg.sort_values(["min_pval", "sum_score"],
-                              ascending=[True, False]).head(args.max_regions)
+        if args.cap_mode == "random":
+            reg = reg.sample(n=args.max_regions, random_state=args.seed)
+            print("capped to %d regions drawn at random (seed %d)"
+                  % (args.max_regions, args.seed))
+        else:
+            reg = reg.sort_values(["min_pval", "sum_score"],
+                                  ascending=[True, False]).head(args.max_regions)
+            print("capped to the %d regions with the lowest p-value"
+                  % args.max_regions)
         reg = reg.reset_index(drop=True)
-        print("capped to the %d regions with the lowest p-value"
-              % args.max_regions)
     nb = 2 * args.flank + 1
     nt = kl.shape[1]
     mats = np.zeros((len(reg), nb, nt))
@@ -778,16 +811,15 @@ def cluster_report(df, kl, lut, names, colors, binsize, args, label, setname,
 
 def main():
     args = parse_args()
-    names = [s.strip() for s in args.names.split(",")]
     colors = [s.strip() for s in args.colors.split(",")]
+    label = args.label or args.stats.split("/")[-1].replace(".stats.tsv", "")
+    print("hit_pattern_catalogue.py %s" % VERSION)
+    print("stats: %s" % args.stats)
+    df, kl, names = load_stats(args.stats, args.names)
     if len(colors) < len(names):
         cmap = plt.get_cmap("tab10")
         colors = colors + [matplotlib.colors.to_hex(cmap(i % 10))
                            for i in range(len(colors), len(names))]
-    label = args.label or args.stats.split("/")[-1].replace(".stats.tsv", "")
-    print("hit_pattern_catalogue.py %s" % VERSION)
-    print("stats: %s" % args.stats)
-    df, kl = load_stats(args.stats, names)
     binsize = int(np.median(df["end"].to_numpy() - df["start"].to_numpy()))
     print("tested bins: %d; bin size %d bp; window %d bins (%d bp)"
           % (len(df), binsize, 2 * args.flank + 1,
