@@ -2,8 +2,8 @@
 # ---------------------------------------------------------------------------
 # File:     plot_hic_pair.py
 # Authors:  Katharina E. Hayer (Nina) and Claude (co-created)
-# Version:  1.0.0
-# Date:     2026-12-16
+# Version:  1.1.0
+# Date:     2026-12-17
 # Purpose:  Two or more Hi-C contact maps side by side from sparse text
 #           dumps, e.g. the Myc locus in mouse and in human.
 # Input:    one text file per panel, either
@@ -14,6 +14,8 @@
 #           (MARK_POS and MARK_NAME may be left empty).
 # Note:     each panel has its own color scale (maps differ in depth), so
 #           the figure compares the SHAPE of the contacts, not their level.
+# 1.1.0:    --coarsen N sums N x N bins before plotting (10 kb dumps shown
+#           at 20 or 30 kb), so maps of different depth look comparable.
 # Needs:    numpy, matplotlib.
 # ---------------------------------------------------------------------------
 """Side-by-side Hi-C maps from sparse text dumps."""
@@ -27,7 +29,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.colors import LogNorm
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 
 def parse_region(text):
@@ -75,6 +77,8 @@ def main():
     ap.add_argument("--panel", action="append", required=True,
                     help="LABEL|FILE|CHROM:START-END|MARK_POS|MARK_NAME")
     ap.add_argument("--bin", type=int, default=10000)
+    ap.add_argument("--coarsen", type=int, default=1,
+                    help="sum N x N bins before plotting (default 1 = off)")
     ap.add_argument("--vmax-pct", type=float, default=99.0,
                     help="upper color limit: percentile of non-zero values")
     ap.add_argument("--cmap", default="Reds")
@@ -89,6 +93,11 @@ def main():
         label, path, region, mark_pos, mark_name = [p.strip() for p in parts]
         chrom, start, end = parse_region(region)
         mat, used = read_dump(path, start, end, args.bin)
+        if args.coarsen > 1:
+            c = args.coarsen
+            m = (mat.shape[0] // c) * c
+            mat = mat[:m, :m].reshape(m // c, c, m // c, c).sum(axis=(1, 3))
+            end = start + m * args.bin
         nz = mat[mat > 0]
         vmax = np.percentile(nz, args.vmax_pct)
         vmin = max(np.percentile(nz, 5.0), vmax / 1000.0)
@@ -115,7 +124,7 @@ def main():
         cb.ax.tick_params(labelsize=6)
         cb.set_label("contacts (log scale, own scale per panel)", fontsize=7)
     fig.suptitle("%d kb bins; each panel on its own color scale"
-                 % (args.bin // 1000), fontsize=8, y=0.02)
+                 % (args.bin * args.coarsen // 1000), fontsize=8, y=0.02)
     fig.tight_layout(rect=(0, 0.03, 1, 1))
     fig.savefig(args.out, dpi=300)
     print("wrote %s" % args.out)
