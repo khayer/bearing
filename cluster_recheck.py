@@ -2,7 +2,7 @@
 # ---------------------------------------------------------------------------
 # File:     cluster_recheck.py
 # Authors:  Katharina E. Hayer (Nina) and Claude (co-created)
-# Version:  1.1.0
+# Version:  1.2.0
 # Date:     2026-12-18
 # Purpose:  Take the clustered regions of one comparison (output of
 #           hit_pattern_catalogue.py) and ask what the SAME bins do in other
@@ -20,6 +20,10 @@
 # 1.1.0:    also reads the independent-scoring tables (kl_<track name>
 #           columns, about ten million rows); track names are then taken
 #           from the --orig table. Less memory.
+# 1.2.0:    --by lead_track groups the regions by their lead track instead
+#           of by cluster, and the focus is then that one track. Track
+#           names are matched loosely ("RNA+" = "RNAseq +"), so regions of a
+#           production run can be looked up in independent-scoring tables.
 # Needs:    numpy, pandas.
 # ---------------------------------------------------------------------------
 """Re-examine clustered regions in other comparisons."""
@@ -30,8 +34,12 @@ import sys
 import numpy as np
 import pandas as pd
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 DEF_NAMES = "ATAC,RNA+,RNA-,CTCF,Cohesin,H3K27ac"
+
+
+def norm(name):
+    return str(name).lower().replace("seq", "").replace(" ", "")
 
 
 def kl_columns(head):
@@ -93,6 +101,9 @@ def main():
     ap.add_argument("--other", action="append", required=True,
                     help="LABEL=stats.tsv")
     ap.add_argument("--names", default=DEF_NAMES)
+    ap.add_argument("--by", default="cluster",
+                    choices=["cluster", "lead_track"],
+                    help="group the regions by cluster or by lead track")
     ap.add_argument("--flank", type=int, default=3)
     ap.add_argument("--p-nominal", type=float, default=0.05)
     ap.add_argument("--out", required=True, help="output TSV (per region)")
@@ -112,42 +123,48 @@ def main():
         others.append((label, load(path, len(names))))
         print("loaded %s: %d tested bins" % (label, others[-1][1]["n"]))
 
+    index_of = {norm(n): i for i, n in enumerate(names)}
+    reg["group"] = reg[args.by].astype(str)
     focus_of = {}
-    for c, sub in reg.groupby("cluster"):
+    for c, sub in reg.groupby("group"):
         share = sub["lead_track"].value_counts(normalize=True)
-        keep = [t for t, s in share.items() if s >= 0.05 and t in names]
-        focus_of[c] = [names.index(t) for t in keep] or list(range(len(names)))
+        keep = [index_of[norm(t)] for t, s in share.items()
+                if s >= 0.05 and norm(t) in index_of]
+        if not keep:
+            print("NOTE: group %s: no lead track matched a column; using "
+                  "all tracks" % c)
+        focus_of[c] = keep or list(range(len(names)))
 
     rows = []
     for r in reg.itertuples(index=False):
-        focus = focus_of[r.cluster]
+        focus = focus_of[r.group]
         v0, _, _, _ = window_stats(orig, r.chrom, int(r.anchor_start),
                                    args.flank, focus)
-        row = [r.chrom, int(r.anchor_start), r.cluster, r.lead_track, v0]
+        row = [r.chrom, int(r.anchor_start), r.group, r.lead_track, v0]
         for _, tab in others:
             v, tested, minp, anybh = window_stats(
                 tab, r.chrom, int(r.anchor_start), args.flank, focus)
             row += [v, int(tested), minp, int(anybh)]
         rows.append(row)
-    cols = ["chrom", "anchor_start", "cluster", "lead_track", "orig_value"]
+    cols = ["chrom", "anchor_start", "group", "lead_track", "orig_value"]
     for label, _ in others:
         cols += [label + "_value", label + "_tested", label + "_minp",
                  label + "_bh"]
     out = pd.DataFrame(rows, columns=cols)
     out.to_csv(args.out, sep="\t", index=False)
 
-    print("\nfocus tracks per cluster (lead track of >= 5 percent of its regions):")
+    print("\nfocus tracks per %s (lead track of >= 5 percent of its "
+          "regions):" % args.by)
     for c in sorted(focus_of):
-        print("  cluster %s: %s" % (c, ", ".join(names[t]
-                                                 for t in focus_of[c])))
+        print("  %s: %s" % (c, ", ".join(names[t] for t in focus_of[c])))
     print("\nPer cluster and comparison. tested = any window bin above the "
           "testing floor;\nsame_sign = focus value has the sign it has in "
           "the original comparison (of all regions);\nratio = median of "
           "other value / original value (untested regions count as 0).")
-    print("cluster\tn\tcomparison\ttested_pct\tnominal_pct\tBH_pct\t"
+    print("group\tn\tcomparison\ttested_pct\tnominal_pct\tBH_pct\t"
           "same_sign_pct\topposite_pct\tmedian_orig\tmedian_other\t"
           "median_ratio")
-    for c, sub in out.groupby("cluster"):
+    for c, sub in out.groupby("group"):
         n = len(sub)
         v0 = sub["orig_value"].to_numpy()
         for label, _ in others:
