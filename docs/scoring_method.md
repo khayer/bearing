@@ -177,6 +177,27 @@ signals are zero. Note that this introduces a subtle artifact in genuinely
 zero-signal bins -- see section 5 (Low-Signal Masking) for how this is handled. The vector P_{b} can be interpreted as: "given that a signal
 is present in this bin, what fraction of it comes from each track?"
 
+#### Composition prior (optional; on in the workflow config)
+
+With `--prior-strength ALPHA` (workflow config key `prior_strength`) greater
+than 0, the composition of each bin is shrunk toward the background Q of
+section 3 before it is scored:
+
+```text
+P_{b,i} = ( x_{b,i} + ALPHA * Q_i ) / ( sum_j(x_{b,j}) + ALPHA )
+```
+
+x is the clipped signal that P is built from, Q is computed from the unshrunk
+compositions, and ALPHA is in the units of the summed signal of a bin. A bin
+whose summed signal is much larger than ALPHA keeps its composition. A bin
+whose summed signal is comparable to or below ALPHA is pulled toward Q, so its
+score goes smoothly to 0 instead of jumping between 0 (below the low-signal
+mask of section 5) and the single-track ceiling log2(1/Q_i) (just above it). A
+bin with no signal gets P = Q and scores 0. The command-line default is 0
+(off). `workflow/config/config.yaml` sets `prior_strength: 1`, the value used
+for the analyses in the manuscript. With the prior on, the score is not exactly
+invariant to multiplying all tracks of a bin by one factor.
+
 ### 3. Computing the Background Distribution Q
 
 The background distribution Q represents the genome-wide average signal
@@ -232,8 +253,13 @@ if sum_i( x_{b,i} ) < min_signal:
     score_{b,i} = 0  for all i
 ```
 
-The default threshold is 0.01 and can be adjusted with the --min-signal
-argument (set to 0 to disable entirely).
+The command-line default threshold is 0.01 and can be adjusted with the
+--min-signal argument (set to 0 to disable entirely).
+`workflow/config/config.yaml` sets `min_signal: 0.1`, the value used for the
+analyses in the manuscript. The threshold is applied to the track values as
+given, so it has to be chosen for the scale of the input tracks. It is a
+different quantity from the testing floor of the p-value step, which has the
+same flag name in `bearing_pvalue.py` (see `statistics.md`).
 
 This step is necessary because the pseudocount added in step 2 introduces
 a subtle artifact in zero-signal bins. Without masking, a bin where every

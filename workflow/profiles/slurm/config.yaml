@@ -15,7 +15,9 @@ rerun-incomplete: true
 # the shared filesystem can make the pyBigWig C reader fail or abort). Such
 # failures pass on a retry; deterministic errors still fail after exhausting
 # retries. 3 retries comfortably covers transient filesystem hiccups.
-retries: 1
+# Raised from 1 to 3 on 2026-12-19: in the run of 2026-12-17 three of 1,000
+# perm_sample_one jobs failed both attempts, so the p-value steps never ran.
+retries: 3
 # Re-run a job only when its INPUTS are newer than its outputs (mtime), not
 # when the rule's code/params change. Without this, editing the Snakefile
 # re-triggers completed data steps. Set this once you trust the code is final;

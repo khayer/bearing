@@ -520,7 +520,9 @@ rule compare:
     input: sheet=out("samples.qcat.tsv"), score=out("score.done"), regions=REGIONS
     output: done=touch(out("compare.done"))
     threads: 10
-    resources: mem_mb=200000, runtime=1440, cpus_per_task=10
+    # 300 GB: the run of 2026-12-17 was killed at 200 GB (peak 201 GB) and
+    # passed on the retry at 201.7 GB against a 200 GB request.
+    resources: mem_mb=300000, runtime=1440, cpus_per_task=10
     benchmark: out("benchmarks", "compare.tsv")
     shell:
         "python {BIN}/compare_qcat.py --sheet {input.sheet} --out {OUT}/compare "
@@ -1250,8 +1252,15 @@ rule dchic_manuscript:
         "conda run --no-capture-output -n {params.renv} bash run_all_manuscript.sh && "
         "mkdir -p $(dirname {output.bg}) && cp {params.scratch_bg} {output.bg}"
 
+# dchic_manuscript and dchic_lymphoid share one scratch folder (DCHIC_SCRATCH)
+# and write files of the same name there. Started together they collide (run
+# of 2026-12-17: "File ... chr12.cmat.txt already exists", dchic_manuscript
+# failed twice). The second input only orders the two rules: lymphoid starts
+# after manuscript has finished. It is not read by the shell command.
 rule dchic_lymphoid:
-    input: out("dchic", "convert.done")
+    input:
+        out("dchic", "convert.done"),
+        after_manuscript=rules.dchic_manuscript.output.bg
     output:
         bg=out("dchic", "lymphoid_%s.differential.intra_sample_combined.pcQnm.bedGraph" % DCHIC_RES),
         tsv=os.path.join(DCHIC_LYMPHOID_TABLE_SOURCES,
@@ -1296,11 +1305,18 @@ rule calibration_one:
     # five conditions run in parallel instead of serially in a single job. Each
     # job writes to its own out dir so the script's per-run summary table does
     # not collide/race across the parallel jobs.
-    input: score=out("score.done")
+    # perm.done makes the job wait for ALL permutation qcats.
+    # run_replicate_calibration.sh skips a round whose qcat is missing (it only
+    # warns), and with score.done as the only input the job started while
+    # permutations were still being written: in the run of 2026-12-17 the DP
+    # calibration ran on 99 rounds (perm50 / DP_rep1 had failed twice).
+    # runtime 2880: four conditions needed 22.5-23.1 h and DP hit the 24 h
+    # limit in that run.
+    input: score=out("score.done"), perm=out("perm.done")
     output: summary=out("calibration", "{cond}", "{cond}", "{cond}_summary.txt")
     params: nperms=P.get("n_perms", 10), outdir=lambda wc: out("calibration", wc.cond),
             diff_stat=DIFF_STAT
-    resources: mem_mb=200000, runtime=1440
+    resources: mem_mb=200000, runtime=2880
     shell:
         "bash {BIN}/run_replicate_calibration.sh "
         "--sheet {OUT}/samples.qcat.tsv --out {params.outdir} "

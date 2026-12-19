@@ -9,8 +9,10 @@ BEARING converts continuous BigWig signal tracks into per-bin clamped-KL score
 vectors, attributes each per-bin score to its component assays, compares those
 vectors across conditions, and renders publication figures integrating Hi-C,
 per-track decompositions, p-value overlays, and gene annotations. It requires
-no pre-trained chromatin-state model and no replicates (significance comes from
-an empirical permutation null).
+no pre-trained chromatin-state model. The default significance test is an
+empirical permutation null, which needs no replicates. The optional independent
+scoring mode (see "Scoring modes" below) uses a replicate label-swap null
+instead and needs exactly two replicates per condition.
 
 > **New here?** See [`QUICKSTART.md`](QUICKSTART.md) for a 5-minute, no-data
 > path that installs, runs the tests, and scores a simulated chromosome end to
@@ -67,20 +69,24 @@ library default ever changes.
 
 ### Composition prior for weak bins
 
-The score stage also supports an optional composition prior via
-`bigwig_to_qcat.py --prior-strength` / `config prior_strength`. The default is
-`0.0` (off, identical to the legacy scoring path). When `prior_strength > 0`,
- each bin is shrunk toward the background composition `Q` before scoring:
+The score stage supports a composition prior via
+`bigwig_to_qcat.py --prior-strength` / `config prior_strength`. The command-line
+default is `0.0` (off, identical to the legacy scoring path).
+`workflow/config/config.yaml` sets `prior_strength: 1`, and the analyses in the
+manuscript were run with that value. When `prior_strength > 0`, each bin is
+shrunk toward the background composition `Q` before scoring:
 
 ```text
 P = (x + alpha * Q) / (sum(x) + alpha)
 ```
 
 This smooths the hard cliff created by the raw-signal floor for barely-detectable
-bins while preserving bins with real signal; it is intended for sensitivity
-scans rather than the default production run. The workflow checks this setting via
-`score_provenance` and the permutation workflows pass it through to the null
-scoring so the observed and null score scales stay aligned.
+bins while preserving bins with real signal. `alpha` is in the units of the
+summed signal of a bin, so with the prior on, the score is no longer exactly
+invariant to a common rescaling of all tracks in bins whose summed signal is
+comparable to `alpha`. The workflow checks this setting via `score_provenance`
+and the permutation workflows pass it through to the null scoring so the
+observed and null score scales stay aligned.
 
 Example config:
 
@@ -110,6 +116,34 @@ This generates a derived config under `workflow/config/` and reruns the default
 p-value path with the composition prior on, keeping the observed and permutation
 scores in lockstep.
 
+### Differential test statistic (`diff_stat`)
+
+`bearing_pvalue.py --diff` tests one number per bin, chosen with
+`--diff-stat` / `config diff_stat`:
+
+- `sum` (command-line and Snakefile default): the absolute value of the summed
+  per-track differential. A bin in which one track rises and another falls by
+  the same amount cancels to zero.
+- `l1`: the sum of the absolute per-track differentials. It does not cancel.
+
+The analyses in the manuscript were run with `diff_stat: l1`.
+`workflow/config/config.yaml` does not set the key, so add `diff_stat: l1` to
+your config (or pass `--config diff_stat=l1`) to reproduce them. The statistic
+is applied to the observed bins, to the testing floor (`pvalue_min_signal`) and
+to the permutation null alike. Details: [`docs/statistics.md`](docs/statistics.md).
+
+### Scoring modes (`score_mode`)
+
+- `composition` (default; also when the key is absent): each track is scored by
+  its share of the signal in the bin. This is the method of the manuscript.
+- `independent` (optional): each track is scored against its own genome-wide
+  background after its signal distribution has been matched across samples, and
+  differentials are tested with a replicate label-swap null. It needs exactly
+  two replicates per condition and schedules no permutation jobs. It responds to
+  signal magnitude as well as to balance, so it answers a different question
+  from the composition score; read the limits in
+  [`docs/INDEPENDENT_SCORING.md`](docs/INDEPENDENT_SCORING.md) before using it.
+
 ## Plotting entry points
 
 - `bearing_hic_combined_plot.py` -- **two-condition** comparison figure
@@ -128,6 +162,8 @@ scores in lockstep.
 bigwig_to_qcat.py        BigWig -> qcat scoring (per-bin clamped KL)
 compare_qcat.py          multi-sample QC + differential qcat (all conditions)
 bearing_pvalue.py        empirical permutation p-values (--diff for differentials)
+bearing_swap_pvalue.py   replicate label-swap p-values (score_mode: independent)
+build_cohort_quantile_reference.py   cross-sample matching reference (independent mode)
 regional_enrichment.py   pre-specified regional enrichment test
 consolidate_regional_enrichment.py / render_regional_enrichment_heatmap.py
 generate_perm_nulls.py   permutation-null orchestration
