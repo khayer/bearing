@@ -12,6 +12,15 @@ Counts bins with (|score| in --diff mode) >= --min-signal, early-exiting at
 second. Mirrors bearing_pvalue.parse_qcat extraction. ASCII only.
 
   python assert_qcat_nonempty.py FILE.qcat.bgz --min-signal 0.5 [--min-bins 1000] [--diff]
+
+With --reference OBSERVED.qcat.bgz (added 2026-12-20) it also checks that no
+track is missing: for every chromosome and track in which the reference has at
+least --ref-min-entries bins with a positive score, FILE must have at least
+--min-track-frac of that number. A permutation shifts the tracks along the
+chromosome; it cannot remove a track from a chromosome. In the runs of October
+and December 2026 a few percent of the permutation files had whole tracks
+missing (a failed BigWig read was filled with zeros) and still passed the
+floor check above. The reference is the observed qcat of the same sample.
 """
 import argparse
 import gzip
@@ -61,6 +70,50 @@ def count_above_floor(path, min_signal, min_bins, diff_mode):
     return n
 
 
+def _pairs(col):
+    if col.startswith("{"):
+        return json.loads(col).get("qcat", [])
+    i = col.find("qcat:")
+    if i < 0:
+        return []
+    j = col.find(",raw:", i)
+    return json.loads(col[i + 5:j] if j >= 0 else col[i + 5:])
+
+
+def track_counts(path, diff_mode=False):
+    """{(chrom, track): number of bins in which the track has a positive score
+    (non-zero in --diff mode)}."""
+    counts = {}
+    with gzip.open(path, "rt") as fh:
+        for line in fh:
+            if line.startswith("#") or not line.strip():
+                continue
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 4:
+                continue
+            chrom = parts[0]
+            for sc, tr in _pairs(parts[3]):
+                if (sc != 0) if diff_mode else (sc > 0):
+                    key = (chrom, tr)
+                    counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def missing_tracks(counts, ref_counts, min_frac, ref_min_entries):
+    """[(chrom, track, n, n_ref)] where the file falls below min_frac of the
+    reference; chromosome / track pairs that are sparse in the reference are
+    not judged."""
+    bad = []
+    for key in sorted(ref_counts, key=lambda k: (str(k[0]), str(k[1]))):
+        n_ref = ref_counts[key]
+        if n_ref < ref_min_entries:
+            continue
+        n = counts.get(key, 0)
+        if n < min_frac * n_ref:
+            bad.append((key[0], key[1], n, n_ref))
+    return bad
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -71,6 +124,16 @@ def main():
                     help="minimum above-floor bins required (default 1000).")
     ap.add_argument("--diff", action="store_true",
                     help="use |score| (differential qcat).")
+    ap.add_argument("--reference", default=None,
+                    help="observed qcat.bgz of the same sample; switches on the "
+                         "missing-track check. A path that does not exist is "
+                         "reported and the check is skipped.")
+    ap.add_argument("--min-track-frac", type=float, default=0.2,
+                    help="least fraction of the reference's positive-score bins "
+                         "per chromosome and track (default 0.2).")
+    ap.add_argument("--ref-min-entries", type=int, default=200,
+                    help="judge a chromosome / track only if the reference has "
+                         "at least this many positive-score bins (default 200).")
     args = ap.parse_args()
 
     if not os.path.exists(args.qcat):
@@ -97,6 +160,30 @@ def main():
         )
     print("OK: %s intact, >= %d bins above floor %g"
           % (args.qcat, args.min_bins, args.min_signal))
+    if args.reference is None:
+        return
+    if not os.path.exists(args.reference):
+        print("WARNING: reference %s not found; missing-track check skipped"
+              % args.reference, file=sys.stderr)
+        return
+    try:
+        ref = track_counts(args.reference, args.diff)
+        got = track_counts(args.qcat, args.diff)
+    except Exception as e:
+        sys.exit("ASSERT FAIL: could not count tracks (%s)" % e)
+    bad = missing_tracks(got, ref, args.min_track_frac, args.ref_min_entries)
+    if bad:
+        shown = "\n".join("    %s track %s: %d bins (reference %d)" % b
+                          for b in bad[:20])
+        sys.exit(
+            "ASSERT FAIL: %s has %d chromosome / track pair(s) below %g of the "
+            "reference %s -- a track is missing (failed BigWig read?). Failing "
+            "so this output is not recorded as complete.\n%s%s"
+            % (args.qcat, len(bad), args.min_track_frac, args.reference, shown,
+               "" if len(bad) <= 20 else "\n    ... and %d more" % (len(bad) - 20)))
+    print("OK: no track missing against %s (%d chromosome / track pairs judged)"
+          % (args.reference,
+             sum(1 for v in ref.values() if v >= args.ref_min_entries)))
 
 
 if __name__ == "__main__":

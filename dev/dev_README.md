@@ -12,6 +12,12 @@ This directory holds two kinds of script, and they must not be confused:
      only. Nothing in the paper depends on them. They are listed at the bottom so
      no one runs a superseded version by mistake.
 
+UPDATE 2026-12-19: five of the load-bearing scripts ARE now called by
+workflow/Snakefile (baseline_comparison.py, regional_null_calibration.py,
+regional_empirical_table.py, track_ablation.py, replicate_stability.py; the
+rules are listed in README.md of this folder). For those five the paragraph
+below no longer applies; for the others it still does.
+
 Because the load-bearing scripts are not in the Snakemake DAG, nothing detects
 when their outputs are stale relative to workflow/results/pvalue.done. Re-run
 them after any change to the p-value layer and check with staleness_audit.sh.

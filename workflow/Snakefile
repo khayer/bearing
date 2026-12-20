@@ -573,7 +573,20 @@ rule perm_sample_one:
     output: out("perm", "perm{idx}", "{sample}", "{sample}_perm{idx}.qcat.bgz")
     params:
         n=P["n_perms"], shift=P["min_shift"], seed=P["seed"], minsig=P["min_signal"],
-        norm=_score_norm_flag
+        norm=_score_norm_flag,
+        # Post-write guard, two checks (2026-12-20):
+        # (1) floor = the floor the p-value step tests with (pvalue_min_signal;
+        #     else 0.5 KL / 0.05 JSD), NOT the scoring mask min_signal. In the
+        #     run of 2026-12-17 the guard ran at 0.1, so DP_rep2 perm5 and
+        #     ProB_rep2 perm1 passed and were refused a day later by
+        #     bearing_pvalue.py, after the differential p-values and the
+        #     calibrations had used them.
+        # (2) no track missing against the observed qcat of the same sample
+        #     (written by score_sample before score.done). Skipped with a
+        #     warning if that file is not in OUT.
+        guard_floor=(_PV_MINSIG if _PV_MINSIG is not None
+                     else (0.05 if SCORE_METHOD == "jsd" else 0.5)),
+        guard_ref=lambda wc: out("%s.qcat.bgz" % wc.sample)
     threads: 8
     resources: mem_mb=96000, runtime=720, cpus_per_task=8
     benchmark: out("benchmarks", "perm_sample_one.perm{idx}.{sample}.tsv")
@@ -586,7 +599,8 @@ rule perm_sample_one:
         "{params.norm} --score-method %s %s %s "
         "--shift-workers {threads} --jobs {threads} && "
         "python {BIN}/assert_qcat_nonempty.py {output} "
-        "--min-signal {params.minsig} --min-bins 1000" % (SCORE_METHOD, _BINS_BED_FLAG, PRIOR_FLAG)
+        "--min-signal {params.guard_floor} --min-bins 1000 "
+        "--reference {params.guard_ref}" % (SCORE_METHOD, _BINS_BED_FLAG, PRIOR_FLAG)
 
 # Per-index aggregator: all samples' observed nulls for this permutation exist.
 rule perm_null_one:

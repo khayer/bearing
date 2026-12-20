@@ -1381,11 +1381,14 @@ def _compute_chrom_cache(chrom, chrom_len, bw_paths, normalize_tracks,
     signal_matrix = np.zeros((n, num_states), dtype=np.float32)
 
     for si, bw_path in enumerate(bw_paths):
+        # A failed read must stop the job (Snakemake retries it). It used to
+        # be a warning and the track stayed zero for this chromosome.
         try:
             with pyBigWig.open(str(bw_path)) as bw:
                 signal_matrix[:, si] = mean_signal_in_bins(bw, chrom, bins)
         except Exception as e:
-            print(f"  WARNING: could not read {chrom} from BigWig {si+1}: {e}")
+            raise BigWigReadError(
+                f"could not read {chrom} from BigWig {si+1} ({bw_path}): {e}")
 
     for neg_idx in neg_strand_states:
         col = neg_idx - 1
@@ -1492,15 +1495,29 @@ def _score_chrom_from_cache(chrom, q, npz_path, min_signal, normalize_score,
     return chrom, int(n_masked), chrom_sum, state_totals, len(bins), out_tmp_path
 
 
+class BigWigReadError(RuntimeError):
+    """A BigWig that lists a chromosome could not be read for it.
+
+    Raised instead of filling the track with zeros. A zero-filled track looks
+    like a valid score file (full size, right number of bins) but is a sample
+    with a track missing; in the run of 2026-12-17 and in the production run
+    of October 2026 that happened silently in a few percent of the permutation
+    rounds (read failures under heavy load on the shared file system).
+    """
+
+
 def mean_signal_in_bins(bw, chrom, bins):
     """
     Return a float array of mean BigWig signal for each bin.
-    Missing / NaN values become 0.
+    NaN values (no coverage) become 0. A chromosome that the BigWig does not
+    list has no signal and gives zeros.
 
     Fast path: read the spanned range once with values() and average per bin
     with numpy. Calling bw.stats() once per bin (the previous approach) issues
     millions of summary queries genome-wide and dominated scoring runtime.
-    Falls back to per-bin stats() on any error for robustness.
+
+    A read that FAILS for a chromosome the BigWig lists is retried and then
+    raises BigWigReadError. It is never turned into zeros (see the class).
     """
     n = len(bins)
     vals = np.zeros(n, dtype=np.float32)
@@ -1510,45 +1527,54 @@ def mean_signal_in_bins(bw, chrom, bins):
     span_end = int(bins[-1][1])
     try:
         chrom_len = bw.chroms(chrom)
-        if chrom_len is not None:
-            span_end = min(span_end, int(chrom_len))
-    except Exception:
-        pass
-    # Bulk read with a few retries: under heavy concurrent load on a shared
-    # filesystem the pyBigWig reader can fail transiently; a brief retry
-    # avoids killing the whole scoring job over a momentary read hiccup.
+    except Exception as exc:
+        raise BigWigReadError("could not read the chromosome list for %s: %s"
+                              % (chrom, exc))
+    if chrom_len is None:
+        return vals            # chromosome not in this BigWig: no signal
+    chrom_len = int(chrom_len)
+    span_end = min(span_end, chrom_len)
+    if span_end <= span_start:
+        return vals
+    # Bulk read with retries: under heavy concurrent load on a shared
+    # filesystem the pyBigWig reader can fail transiently.
     raw = None
-    for attempt in range(3):
+    last_exc = None
+    for attempt in range(5):
         try:
             raw = bw.values(chrom, span_start, span_end, numpy=True)
             break
-        except Exception:
-            if attempt < 2:
-                time.sleep(0.5 * (attempt + 1))
-            else:
-                raw = None
+        except Exception as exc:
+            last_exc = exc
+            raw = None
+            if attempt < 4:
+                time.sleep(0.5 * (2 ** attempt))
     if raw is not None:
-        try:
-            raw = np.nan_to_num(raw, nan=0.0).astype(np.float32)
-            for i, (s, e) in enumerate(bins):
-                a = int(s) - span_start
-                b = int(e) - span_start
-                if a < 0:
-                    a = 0
-                if b > len(raw):
-                    b = len(raw)
-                if b > a:
-                    vals[i] = raw[a:b].mean()
-            return vals
-        except Exception:
-            pass
-    # Fallback: per-bin stats (slower but robust)
+        raw = np.nan_to_num(raw, nan=0.0).astype(np.float32)
+        for i, (s, e) in enumerate(bins):
+            a = int(s) - span_start
+            b = int(e) - span_start
+            if a < 0:
+                a = 0
+            if b > len(raw):
+                b = len(raw)
+            if b > a:
+                vals[i] = raw[a:b].mean()
+        return vals
+    # Fallback: per-bin stats (slower). The first failure ends it: after five
+    # failed bulk reads this file is not readable right now.
     for i, (s, e) in enumerate(bins):
+        s = int(s)
+        e = min(int(e), chrom_len)
+        if e <= s:
+            continue
         try:
             v = bw.stats(chrom, s, e, type="mean")[0]
-            vals[i] = 0.0 if (v is None or math.isnan(v)) else float(v)
-        except Exception:
-            vals[i] = 0.0
+        except Exception as exc:
+            raise BigWigReadError(
+                "BigWig read failed for %s (bulk read: %s; per-bin read at "
+                "%d-%d: %s)" % (chrom, last_exc, s, e, exc))
+        vals[i] = 0.0 if (v is None or math.isnan(v)) else float(v)
     return vals
 
 
@@ -2527,7 +2553,9 @@ def run(bw_paths, out_path, chrom_sizes, chroms=None, regions=None,
                 try:
                     signal_matrix[:, si] = mean_signal_in_bins(bw, chrom, bins)
                 except Exception as e:
-                    print(f"  WARNING: could not read {chrom} from BigWig {si+1}: {e}")
+                    raise BigWigReadError(
+                        f"could not read {chrom} from BigWig {si+1} "
+                        f"({bw_paths[si]}): {e}")
 
             for neg_idx in _neg_strand:
                 col = neg_idx - 1  # convert to 0-based
