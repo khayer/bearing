@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # ----------------------------------------------------------------------
 # File     : bigwig_correlation.py
-# Version  : 1.0.0
-# Date     : 2026-12-20
+# Version  : 1.0.1
+# Date     : 2026-12-20 (1.0.1: relative BigWig paths resolve against
+#            --base-dir = data_dir of the workflow config, as in the Snakefile)
 # Authors  : Katharina E. Hayer (Nina) and Claude (Anthropic, Fable 5.2),
 #            co-created
 # ----------------------------------------------------------------------
@@ -10,7 +11,7 @@
 # other, before any scoring: do the tracks group by assay or by condition?
 #
 # Reads the sheet (columns sample, condition, bw; bw = comma-separated
-# BigWig paths in panel order, relative to the sheet), takes the mean signal
+# BigWig paths in panel order; relative paths as in the pipeline, see resolve), takes the mean signal
 # in fixed windows over chr1-19 and chrX (absolute value, so the minus-strand
 # RNA track counts as signal), drops windows that are zero in every track,
 # and writes
@@ -32,6 +33,7 @@
 #
 # Usage:
 #   python3 bigwig_correlation.py --sheet workflow/config/samples.tsv \
+#       --base-dir /mnt/isilon/bassing_lab/integration_paper/bearing \
 #       --chrom-sizes workflow/resources/mm10.chrom.sizes \
 #       --tracks "ATAC,RNAseq +,RNAseq -,CTCF,Cohesin,H3K27ac" \
 #       --out bigwig_corr/production
@@ -43,7 +45,24 @@ from collections import Counter
 import numpy as np
 
 
-def read_sheet(path):
+def resolve(p, sheet_dir, base_dir):
+    """Relative BigWig paths: --base-dir if given (use the data_dir of the
+    workflow config, as the Snakefile does). Without it: the folder two
+    levels above the sheet (the repo root for workflow/config/samples.tsv,
+    which is the usual data_dir), then one level above, then the sheet's
+    own folder; the first that holds the file is used."""
+    if os.path.isabs(p):
+        return p
+    up = os.path.dirname(sheet_dir)
+    tries = [base_dir] if base_dir else [os.path.dirname(up), up, sheet_dir]
+    for b in tries:
+        c = os.path.normpath(os.path.join(b, p))
+        if os.path.exists(c):
+            return c
+    return os.path.normpath(os.path.join(tries[0], p))
+
+
+def read_sheet(path, base_dir=None):
     rows = []
     base = os.path.dirname(os.path.abspath(path))
     header = None
@@ -63,7 +82,7 @@ def read_sheet(path):
             if not get("sample") or not get("bw") or not get("condition"):
                 continue                      # Hi-C-only rows
             bws = [p.strip() for p in get("bw").split(",") if p.strip()]
-            bws = [p if os.path.isabs(p) else os.path.normpath(os.path.join(base, p)) for p in bws]
+            bws = [resolve(p, base, base_dir) for p in bws]
             rows.append((get("sample"), get("condition"), bws))
     return rows
 
@@ -137,13 +156,16 @@ def main():
     ap.add_argument("--chrom-sizes", required=True)
     ap.add_argument("--tracks", default="ATAC,RNAseq +,RNAseq -,CTCF,Cohesin,H3K27ac",
                     help="track names in panel order, comma-separated")
+    ap.add_argument("--base-dir", default=None,
+                    help="folder that relative BigWig paths of the sheet start from: data_dir of "
+                         "the workflow config (default: tried two and one level above the sheet)")
     ap.add_argument("--bin-size", type=int, default=5000)
     ap.add_argument("--exact", action="store_true", help="read full-resolution data (slower)")
     ap.add_argument("--out", required=True, help="output prefix")
     a = ap.parse_args()
 
     names = [t.strip() for t in a.tracks.split(",")]
-    rows = read_sheet(a.sheet)
+    rows = read_sheet(a.sheet, a.base_dir)
     if not rows:
         sys.exit("no sample rows in the sheet")
     keep = ["chr%d" % i for i in range(1, 20)] + ["chrX"]
@@ -228,7 +250,7 @@ def main():
 
     with open(a.out + ".summary.txt", "w") as fh:
         w = lambda s="": fh.write(s + "\n")
-        w("bigwig_correlation.py 1.0.0")
+        w("bigwig_correlation.py 1.0.1")
         w("sheet: %s" % os.path.abspath(a.sheet))
         w("tracks: %d (%d samples x %d assays); window %d bp; %s; chr1-19 and chrX" % (
             n, len(rows), len(names), a.bin_size, "exact means" if a.exact else "zoom-level means"))
