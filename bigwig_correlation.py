@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+# ----------------------------------------------------------------------
+# File     : bigwig_correlation.py
+# Version  : 1.0.0
+# Date     : 2026-12-20
+# Authors  : Katharina E. Hayer (Nina) and Claude (Anthropic, Fable 5.2),
+#            co-created
+# ----------------------------------------------------------------------
+# Correlation of the input BigWigs of a BEARING sample sheet with each
+# other, before any scoring: do the tracks group by assay or by condition?
+#
+# Reads the sheet (columns sample, condition, bw; bw = comma-separated
+# BigWig paths in panel order, relative to the sheet), takes the mean signal
+# in fixed windows over chr1-19 and chrX (absolute value, so the minus-strand
+# RNA track counts as signal), drops windows that are zero in every track,
+# and writes
+#   <prefix>.spearman.tsv   Spearman correlation, all tracks against all
+#   <prefix>.pearson_log1p.tsv  Pearson correlation of log1p(signal)
+#   <prefix>.summary.txt    the numbers to quote (see below)
+#   <prefix>.heatmap.pdf / .png  clustered Spearman heatmap with two colour
+#                           bars (assay, condition)
+# Summary: mean correlation of track pairs by kind (same assay and same
+# condition = replicates; same assay, other condition; other assay, same
+# sample or condition; other assay, other condition), the nearest neighbour
+# of every track, and how well a cut of the clustering tree matches assay
+# and condition (adjusted Rand index; 1 = identical grouping, 0 = chance).
+#
+# Window means come from the BigWig zoom levels by default (fast, little
+# disk reading; approximate). --exact reads the full-resolution data.
+# Needs pyBigWig, numpy, scipy, matplotlib. Reads only; writes only --out.
+# ASCII-only source.
+#
+# Usage:
+#   python3 bigwig_correlation.py --sheet workflow/config/samples.tsv \
+#       --chrom-sizes workflow/resources/mm10.chrom.sizes \
+#       --tracks "ATAC,RNAseq +,RNAseq -,CTCF,Cohesin,H3K27ac" \
+#       --out bigwig_corr/production
+import argparse
+import os
+import sys
+from collections import Counter
+
+import numpy as np
+
+
+def read_sheet(path):
+    rows = []
+    base = os.path.dirname(os.path.abspath(path))
+    header = None
+    with open(path) as fh:
+        for line in fh:
+            line = line.rstrip("\n")
+            if not line.strip() or line.startswith("#"):
+                continue
+            f = line.split("\t")
+            if header is None:
+                header = {h: i for i, h in enumerate(f)}
+                for need in ("sample", "condition", "bw"):
+                    if need not in header:
+                        sys.exit("sheet has no column %r" % need)
+                continue
+            get = lambda k: f[header[k]].strip() if header[k] < len(f) else ""
+            if not get("sample") or not get("bw") or not get("condition"):
+                continue                      # Hi-C-only rows
+            bws = [p.strip() for p in get("bw").split(",") if p.strip()]
+            bws = [p if os.path.isabs(p) else os.path.normpath(os.path.join(base, p)) for p in bws]
+            rows.append((get("sample"), get("condition"), bws))
+    return rows
+
+
+def read_chroms(path, keep):
+    out = []
+    with open(path) as fh:
+        for line in fh:
+            f = line.split()
+            if len(f) >= 2 and f[0] in keep:
+                out.append((f[0], int(f[1])))
+    order = {c: i for i, c in enumerate(keep)}
+    return sorted(out, key=lambda x: order[x[0]])
+
+
+def track_vector(path, chroms, bin_size, exact):
+    import pyBigWig
+    bw = pyBigWig.open(path)
+    if bw is None:
+        sys.exit("cannot open %s" % path)
+    have = bw.chroms()
+    parts = []
+    for chrom, length in chroms:
+        n = length // bin_size
+        if n < 1:
+            continue
+        if chrom not in have:
+            parts.append(np.zeros(n))
+            continue
+        end = min(n * bin_size, have[chrom])
+        nb = end // bin_size
+        vals = bw.stats(chrom, 0, nb * bin_size, nBins=nb, type="mean", exact=exact)
+        v = np.array([0.0 if x is None else x for x in vals], dtype=float)
+        v[~np.isfinite(v)] = 0.0
+        if nb < n:
+            v = np.concatenate([v, np.zeros(n - nb)])
+        parts.append(np.abs(v))
+    bw.close()
+    return np.concatenate(parts)
+
+
+def rank_columns(x):
+    from scipy.stats import rankdata
+    return np.column_stack([rankdata(x[:, j]) for j in range(x.shape[1])])
+
+
+def adjusted_rand(a, b):
+    a = np.asarray(a)
+    b = np.asarray(b)
+    n = len(a)
+    comb = lambda k: k * (k - 1) / 2.0
+    pairs = Counter(zip(a.tolist(), b.tolist()))
+    s_ab = sum(comb(v) for v in pairs.values())
+    s_a = sum(comb(v) for v in Counter(a.tolist()).values())
+    s_b = sum(comb(v) for v in Counter(b.tolist()).values())
+    exp = s_a * s_b / comb(n)
+    mx = 0.5 * (s_a + s_b)
+    return float("nan") if mx == exp else (s_ab - exp) / (mx - exp)
+
+
+def write_matrix(path, labels, m):
+    with open(path, "w") as fh:
+        fh.write("track\t" + "\t".join(labels) + "\n")
+        for lab, row in zip(labels, m):
+            fh.write(lab + "\t" + "\t".join("%.4f" % v for v in row) + "\n")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Correlation of the input BigWigs of a BEARING sample sheet")
+    ap.add_argument("--sheet", required=True)
+    ap.add_argument("--chrom-sizes", required=True)
+    ap.add_argument("--tracks", default="ATAC,RNAseq +,RNAseq -,CTCF,Cohesin,H3K27ac",
+                    help="track names in panel order, comma-separated")
+    ap.add_argument("--bin-size", type=int, default=5000)
+    ap.add_argument("--exact", action="store_true", help="read full-resolution data (slower)")
+    ap.add_argument("--out", required=True, help="output prefix")
+    a = ap.parse_args()
+
+    names = [t.strip() for t in a.tracks.split(",")]
+    rows = read_sheet(a.sheet)
+    if not rows:
+        sys.exit("no sample rows in the sheet")
+    keep = ["chr%d" % i for i in range(1, 20)] + ["chrX"]
+    chroms = read_chroms(a.chrom_sizes, keep)
+    if not chroms:
+        sys.exit("no chr1-19 / chrX in the chrom sizes file")
+
+    labels, assay, cond, sample, files = [], [], [], [], []
+    for s, c, bws in rows:
+        if len(bws) != len(names):
+            sys.exit("%s: %d BigWigs but %d track names" % (s, len(bws), len(names)))
+        for nm, p in zip(names, bws):
+            if not os.path.exists(p):
+                sys.exit("missing BigWig: %s" % p)
+            labels.append("%s | %s" % (s, nm))
+            assay.append(nm)
+            cond.append(c)
+            sample.append(s)
+            files.append(p)
+    n = len(files)
+    print("%d tracks, %d samples, window %d bp, %s" % (n, len(rows), a.bin_size,
+                                                       "exact" if a.exact else "zoom-level means"))
+    cols = []
+    for k, p in enumerate(files):
+        cols.append(track_vector(p, chroms, a.bin_size, a.exact))
+        print("  read %2d/%d %s" % (k + 1, n, os.path.basename(p)), flush=True)
+    x = np.column_stack(cols)
+    nz = (x > 0).any(axis=1)
+    x = x[nz]
+    frac_nonzero = (x > 0).mean(axis=0)
+    constant = [labels[j] for j in range(n) if np.ptp(x[:, j]) == 0]
+    if constant:
+        sys.exit("track(s) without any signal: " + "; ".join(constant))
+
+    spear = np.corrcoef(rank_columns(x), rowvar=False)
+    pear = np.corrcoef(np.log1p(x), rowvar=False)
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+    write_matrix(a.out + ".spearman.tsv", labels, spear)
+    write_matrix(a.out + ".pearson_log1p.tsv", labels, pear)
+
+    from scipy.cluster.hierarchy import linkage, fcluster, leaves_list
+    from scipy.spatial.distance import squareform
+    d = 1.0 - spear
+    np.fill_diagonal(d, 0.0)
+    d = (d + d.T) / 2.0
+    z = linkage(squareform(d, checks=False), method="average")
+    order = leaves_list(z)
+
+    assay_set = list(dict.fromkeys(assay))
+    cond_set = list(dict.fromkeys(cond))
+    a_id = [assay_set.index(v) for v in assay]
+    c_id = [cond_set.index(v) for v in cond]
+    ari_assay = adjusted_rand(fcluster(z, len(assay_set), "maxclust"), a_id)
+    ari_cond = adjusted_rand(fcluster(z, len(cond_set), "maxclust"), c_id)
+
+    kinds = {"same assay, same condition (replicates)": [], "same assay, other condition": [],
+             "other assay, same sample": [], "other assay, same condition (other replicate)": [],
+             "other assay, other condition": []}
+    for i in range(n):
+        for j in range(i + 1, n):
+            if assay[i] == assay[j]:
+                k = "same assay, same condition (replicates)" if cond[i] == cond[j] else "same assay, other condition"
+            elif sample[i] == sample[j]:
+                k = "other assay, same sample"
+            elif cond[i] == cond[j]:
+                k = "other assay, same condition (other replicate)"
+            else:
+                k = "other assay, other condition"
+            kinds[k].append(spear[i, j])
+
+    nn_same_assay = nn_same_cond = 0
+    nn_lines = []
+    for i in range(n):
+        r = spear[i].copy()
+        r[i] = -np.inf
+        j = int(np.argmax(r))
+        nn_same_assay += assay[i] == assay[j]
+        nn_same_cond += cond[i] == cond[j]
+        nn_lines.append("%s\t%s\t%.3f\t%s\t%s" % (labels[i], labels[j], spear[i, j],
+                                                  "yes" if assay[i] == assay[j] else "no",
+                                                  "yes" if cond[i] == cond[j] else "no"))
+
+    with open(a.out + ".summary.txt", "w") as fh:
+        w = lambda s="": fh.write(s + "\n")
+        w("bigwig_correlation.py 1.0.0")
+        w("sheet: %s" % os.path.abspath(a.sheet))
+        w("tracks: %d (%d samples x %d assays); window %d bp; %s; chr1-19 and chrX" % (
+            n, len(rows), len(names), a.bin_size, "exact means" if a.exact else "zoom-level means"))
+        w("windows used (nonzero in at least one track): %d of %d" % (int(nz.sum()), len(nz)))
+        w()
+        w("Spearman correlation of track pairs, by kind of pair")
+        w("kind\tpairs\tmean\tmedian\tmin\tmax")
+        for k, v in kinds.items():
+            if v:
+                w("%s\t%d\t%.3f\t%.3f\t%.3f\t%.3f" % (k, len(v), np.mean(v), np.median(v), np.min(v), np.max(v)))
+        w()
+        w("Nearest neighbour (highest Spearman) of each track")
+        w("same assay: %d of %d; same condition: %d of %d" % (nn_same_assay, n, nn_same_cond, n))
+        w()
+        w("Average-linkage tree on 1 - Spearman, cut into as many groups as there are assays / conditions")
+        w("adjusted Rand index against assay (%d groups): %.3f" % (len(assay_set), ari_assay))
+        w("adjusted Rand index against condition (%d groups): %.3f" % (len(cond_set), ari_cond))
+        w("(1 = the tree groups reproduce the labels, 0 = no better than chance)")
+        w()
+        w("Mean Spearman within assay, over conditions (replicate pairs excluded) / replicate pairs")
+        for nm in assay_set:
+            idx = [i for i in range(n) if assay[i] == nm]
+            oth = [spear[i, j] for i in idx for j in idx if i < j and cond[i] != cond[j]]
+            rep = [spear[i, j] for i in idx for j in idx if i < j and cond[i] == cond[j]]
+            w("%s\t%.3f\t%.3f" % (nm, np.mean(oth) if oth else float("nan"), np.mean(rep) if rep else float("nan")))
+        w()
+        w("Fraction of used windows with signal, per track")
+        for lab, v in zip(labels, frac_nonzero):
+            w("%s\t%.3f" % (lab, v))
+        w()
+        w("track\tnearest neighbour\tSpearman\tsame assay\tsame condition")
+        for ln in nn_lines:
+            w(ln)
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Patch
+    pal_a = ["#7b3294", "#4393c3", "#053061", "#d6604d", "#67001f", "#1b7837", "#999999", "#b8860b"]
+    pal_c = ["#000000", "#e69f00", "#56b4e9", "#009e73", "#cc79a7", "#d55e00", "#0072b2", "#f0e442"]
+    m = spear[np.ix_(order, order)]
+    size = max(8.0, 0.2 * n + 3.0)
+    fig = plt.figure(figsize=(size + 2.2, size))
+    gs = fig.add_gridspec(1, 4, width_ratios=[0.03, 0.03, 1.0, 0.04], wspace=0.03,
+                          left=0.03, right=0.86, top=0.93, bottom=0.26)
+    for k, (ids, pal) in enumerate(((a_id, pal_a), (c_id, pal_c))):
+        ax = fig.add_subplot(gs[0, k])
+        col = np.array([[matplotlib.colors.to_rgb(pal[ids[i] % len(pal)])] for i in order])
+        ax.imshow(col, aspect="auto", interpolation="nearest")
+        ax.set_xticks([0])
+        ax.set_xticklabels([["assay", "condition"][k]], rotation=90, fontsize=8)
+        ax.set_yticks([])
+    ax = fig.add_subplot(gs[0, 2])
+    im = ax.imshow(m, vmin=min(0.0, float(m.min())), vmax=1.0, cmap="viridis", aspect="auto", interpolation="nearest")
+    ax.set_xticks(range(n))
+    ax.set_xticklabels([labels[i] for i in order], rotation=90, fontsize=6)
+    ax.set_yticks(range(n))
+    ax.yaxis.tick_right()
+    ax.set_yticklabels([labels[i] for i in order], fontsize=6)
+    ax.set_title("Input BigWigs: Spearman correlation, %d bp windows (order: average-linkage clustering)"
+                 % a.bin_size, fontsize=10)
+    cax = fig.add_axes([0.05, 0.10, 0.25, 0.015])
+    fig.colorbar(im, cax=cax, orientation="horizontal").set_label("Spearman correlation", fontsize=8)
+    cax.tick_params(labelsize=7)
+    fig.legend(handles=[Patch(color=pal_a[i % len(pal_a)], label=v) for i, v in enumerate(assay_set)],
+               title="assay", loc="lower left", bbox_to_anchor=(0.36, 0.03), fontsize=7, title_fontsize=8,
+               ncol=2, frameon=False)
+    fig.legend(handles=[Patch(color=pal_c[i % len(pal_c)], label=v) for i, v in enumerate(cond_set)],
+               title="condition", loc="lower left", bbox_to_anchor=(0.62, 0.03), fontsize=7, title_fontsize=8,
+               ncol=2, frameon=False)
+    fig.savefig(a.out + ".heatmap.pdf")
+    fig.savefig(a.out + ".heatmap.png", dpi=200)
+    print(open(a.out + ".summary.txt").read().split("Fraction of used windows")[0])
+    print("wrote %s.{spearman.tsv,pearson_log1p.tsv,summary.txt,heatmap.pdf,heatmap.png}" % a.out)
+
+
+if __name__ == "__main__":
+    main()
