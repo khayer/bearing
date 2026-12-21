@@ -21,6 +21,12 @@ chromosome; it cannot remove a track from a chromosome. In the runs of October
 and December 2026 a few percent of the permutation files had whole tracks
 missing (a failed BigWig read was filled with zeros) and still passed the
 floor check above. The reference is the observed qcat of the same sample.
+Version 2 (2026-12-21): only the main chromosomes are judged (not chrY, chrM
+or contigs with an underscore in the name), a pair needs 2000 reference bins
+(was 200) and the limit is 0.05 of the reference (was 0.2). Version 1 failed
+about 680 healthy permutation files of one run on chrY, where a shifted track
+can lose most of its few scored bins; the two real cases of that run (7 of
+84,517 and 0 of 46,512 bins on chr16) are still caught.
 """
 import argparse
 import gzip
@@ -99,12 +105,24 @@ def track_counts(path, diff_mode=False):
     return counts
 
 
-def missing_tracks(counts, ref_counts, min_frac, ref_min_entries):
+def judged(chrom, ignore):
+    """Chromosomes the missing-track check looks at. Unplaced and alternate
+    contigs (a name with an underscore, e.g. chrUn_JH584304, chr1_GL456210_random)
+    and the names in `ignore` (default chrY, chrM) are left out: they hold few
+    scored bins, and a shifted track can lose most of them without any fault.
+    In the run of 2026-12-20 chrY alone failed about 680 healthy permutation
+    files at the first version's settings (0.2 of the reference, 200 bins)."""
+    return "_" not in chrom and chrom not in ignore
+
+
+def missing_tracks(counts, ref_counts, min_frac, ref_min_entries, ignore=("chrY", "chrM")):
     """[(chrom, track, n, n_ref)] where the file falls below min_frac of the
-    reference; chromosome / track pairs that are sparse in the reference are
-    not judged."""
+    reference; chromosome / track pairs that are sparse in the reference, and
+    chromosomes that are not judged (see judged), are skipped."""
     bad = []
     for key in sorted(ref_counts, key=lambda k: (str(k[0]), str(k[1]))):
+        if not judged(str(key[0]), ignore):
+            continue
         n_ref = ref_counts[key]
         if n_ref < ref_min_entries:
             continue
@@ -128,12 +146,17 @@ def main():
                     help="observed qcat.bgz of the same sample; switches on the "
                          "missing-track check. A path that does not exist is "
                          "reported and the check is skipped.")
-    ap.add_argument("--min-track-frac", type=float, default=0.2,
+    ap.add_argument("--min-track-frac", type=float, default=0.05,
                     help="least fraction of the reference's positive-score bins "
-                         "per chromosome and track (default 0.2).")
-    ap.add_argument("--ref-min-entries", type=int, default=200,
+                         "per chromosome and track (default 0.05; a zero-filled "
+                         "track has none or a handful).")
+    ap.add_argument("--ref-min-entries", type=int, default=2000,
                     help="judge a chromosome / track only if the reference has "
-                         "at least this many positive-score bins (default 200).")
+                         "at least this many positive-score bins (default 2000).")
+    ap.add_argument("--ignore-chroms", default="chrY,chrM",
+                    help="comma-separated chromosomes the missing-track check "
+                         "skips (default chrY,chrM); names with an underscore "
+                         "(unplaced / alternate contigs) are always skipped.")
     args = ap.parse_args()
 
     if not os.path.exists(args.qcat):
@@ -171,7 +194,8 @@ def main():
         got = track_counts(args.qcat, args.diff)
     except Exception as e:
         sys.exit("ASSERT FAIL: could not count tracks (%s)" % e)
-    bad = missing_tracks(got, ref, args.min_track_frac, args.ref_min_entries)
+    ignore = tuple(c.strip() for c in args.ignore_chroms.split(",") if c.strip())
+    bad = missing_tracks(got, ref, args.min_track_frac, args.ref_min_entries, ignore)
     if bad:
         shown = "\n".join("    %s track %s: %d bins (reference %d)" % b
                           for b in bad[:20])
@@ -183,7 +207,8 @@ def main():
                "" if len(bad) <= 20 else "\n    ... and %d more" % (len(bad) - 20)))
     print("OK: no track missing against %s (%d chromosome / track pairs judged)"
           % (args.reference,
-             sum(1 for v in ref.values() if v >= args.ref_min_entries)))
+             sum(1 for k, v in ref.items()
+                 if v >= args.ref_min_entries and judged(str(k[0]), ignore))))
 
 
 if __name__ == "__main__":

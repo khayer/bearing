@@ -135,9 +135,11 @@ def test_guard_fails_when_a_track_is_missing_on_one_chromosome(tmp_path):
     ref, perm = tmp_path / "obs.qcat.bgz", tmp_path / "perm.qcat.bgz"
     write_qcat(ref, {"chr1": {1, 2, 3}, "chr2": {1, 2, 3}})
     write_qcat(perm, {"chr1": {1, 2, 3}, "chr2": {1, 3}})   # track 2 lost on chr2
-    r = run_guard(perm, "--reference", ref)
+    r = run_guard(perm, "--reference", ref, "--ref-min-entries", 200)
     assert r.returncode != 0
     assert "chr2 track 2: 0 bins (reference 400)" in r.stderr
+    # with the default (2000 bins) a pair this small is not judged
+    assert run_guard(perm, "--reference", ref).returncode == 0
     # without the reference the old check alone lets it through
     assert run_guard(perm).returncode == 0
 
@@ -161,3 +163,36 @@ def test_sparse_reference_pairs_are_not_judged():
     got = {("chr1", 1): 450}
     assert guard.missing_tracks(got, ref, 0.2, 200) == []
     assert guard.missing_tracks({("chr1", 1): 50}, ref, 0.2, 200) == [("chr1", 1, 50, 500)]
+
+
+# --- cases from the combined run of 2026-12-20 (version 2 of the check) -----
+def test_defaults_pass_the_healthy_files_that_version_1_failed():
+    """chrY and an unplaced contig lost most of their few scored bins under the
+    shift (0 to 49 of 280; 45 of 241) and failed about 680 healthy files."""
+    ref = {("chr1", 1): 90000, ("chrY", 1): 280, ("chrY", 5): 9000,
+           ("chrUn_JH584304", 5): 241, ("chr1_GL456210_random", 2): 5000, ("chrM", 3): 3000}
+    got = {("chr1", 1): 80000, ("chrY", 1): 0, ("chrY", 5): 3, ("chrUn_JH584304", 5): 45}
+    assert guard.missing_tracks(got, ref, 0.05, 2000) == []
+
+
+def test_defaults_still_catch_the_two_real_cases_of_that_run():
+    ref = {("chr16", 1): 84517, ("chr16", 3): 46512, ("chr16", 2): 30000}
+    got = {("chr16", 1): 7, ("chr16", 2): 29000}
+    assert guard.missing_tracks(got, ref, 0.05, 2000) == [
+        ("chr16", 1, 7, 84517), ("chr16", 3, 0, 46512)]
+
+
+def test_a_track_thinned_by_the_shift_is_not_missing():
+    ref = {("chr5", 4): 40000}
+    assert guard.missing_tracks({("chr5", 4): 4000}, ref, 0.05, 2000) == []     # 10%
+    assert guard.missing_tracks({("chr5", 4): 1999}, ref, 0.05, 2000) != []     # under 5%
+
+
+def test_ignore_list_is_an_option(tmp_path):
+    ref, perm = tmp_path / "obs.qcat.bgz", tmp_path / "perm.qcat.bgz"
+    write_qcat(ref, {"chr1": {1, 2, 3}, "chrY": {1, 2, 3}}, n=2500)
+    write_qcat(perm, {"chr1": {1, 2, 3}, "chrY": {1}}, n=2500)
+    r = run_guard(perm, "--reference", ref)
+    assert r.returncode == 0 and "3 chromosome / track pairs judged" in r.stdout
+    r = run_guard(perm, "--reference", ref, "--ignore-chroms", "chrM")
+    assert r.returncode != 0 and "chrY track 2: 0 bins (reference 2500)" in r.stderr
