@@ -348,6 +348,27 @@ if INDEP and (COHORT_NORM or config.get("normalize", "")):
                      "cohort_reference / normalize from the config")
 if INDEP and bool(config.get("adaptive_binning", False)):
     raise ValueError("score_mode independent is implemented for the fixed grid only")
+# ---- RNA log transform (2026-12-23, K. E. Hayer with Claude) ---------------
+# score_transform: "none" (default; unset = every command and provenance digest
+# unchanged) or "log1p_rna": every scoring call, observed AND permuted, applies
+# x -> log1p(x / c_i) to the RNA tracks before the composition is formed
+# (bigwig_to_qcat.py --normalize-method log1p-tracks). c_i = median nonzero bin
+# value of track i pooled over ALL samples of the sheet (rule log_cofactors,
+# build_log_cofactors.py), one cofactor per track shared by every sample and
+# every permutation. The low-signal mask keeps using the untransformed signal.
+# Not combined with score_mode independent, cohort_reference or normalize.
+# Known gap: dev/replicate_stability.py (Table S13) rescores from the BigWigs
+# without the transform.
+SCORE_TRANSFORM = str(config.get("score_transform", "none") or "none")
+if SCORE_TRANSFORM not in ("none", "log1p_rna"):
+    raise ValueError("config score_transform must be 'none' or 'log1p_rna', got %r"
+                     % SCORE_TRANSFORM)
+LOG1P = SCORE_TRANSFORM == "log1p_rna"
+LOG_COF = out("log_cofactors.tsv")
+if LOG1P and (INDEP or COHORT_NORM or config.get("normalize", "")):
+    raise ValueError("score_transform log1p_rna sets its own normalisation; it is "
+                     "not combined with score_mode independent, cohort_reference "
+                     "or normalize")
 SWAP_STRATA = int(config.get("swap_strata", 10))
 SWAP_CHROMS = str(config.get("swap_chroms", "^chr[0-9]+$"))
 
@@ -423,6 +444,17 @@ rule cohort_reference:
         "--sheet {input.sheet} --chrom-sizes {CS} --blacklist {input.blacklist} "
         "--categories {CATS} --out {output.ref}"
 
+rule log_cofactors:
+    input: sheet=out("samples.bearing.tsv"), blacklist=BL
+    output: tsv=LOG_COF
+    threads: 10
+    resources: mem_mb=64000, runtime=240, cpus_per_task=10
+    benchmark: out("benchmarks", "log_cofactors.tsv")
+    shell:
+        "python {BIN}/build_log_cofactors.py --sheet {input.sheet} "
+        "--chrom-sizes {CS} --blacklist {input.blacklist} --categories {CATS} "
+        "--jobs {threads} %s--out {output.tsv}" % (BIN_SIZE_FLAG + " " if BIN_SIZE_FLAG else "")
+
 rule cohort_match_reference:
     input: sheet=out("samples.bearing.tsv"), blacklist=BL
     output: ref=MATCH_REF
@@ -438,6 +470,9 @@ def _score_norm_flag(wc):
     if INDEP:
         return ("--normalize-tracks --normalize-method cohort-match "
                 "--cohort-reference %s" % MATCH_REF)
+    if LOG1P:
+        return ("--normalize-tracks --normalize-method log1p-tracks "
+                "--cohort-reference %s" % LOG_COF)
     # cohort mode overrides the within-sample normalize knob with the
     # cohort-quantile method + the reference path.
     if COHORT_NORM:
@@ -455,7 +490,8 @@ PROV_BINS_BED       = (ADAPTIVE_SEG if ADAPTIVE else "")
 rule score_sample:
     input:
         blacklist=BL,
-        cohort=(MATCH_REF if INDEP else (COHORT_REF if COHORT_NORM else [])),
+        cohort=(MATCH_REF if INDEP else (COHORT_REF if COHORT_NORM
+                                         else (LOG_COF if LOG1P else []))),
         seg=_SEG_INPUT
     output: qcat=out("{sample}.qcat.bgz")
     params:
@@ -568,7 +604,7 @@ rule region_qc:
 rule perm_sample_one:
     input:
         sheet=out("samples.bearing.tsv"), score=out("score.done"), blacklist=BL,
-        cohort=(COHORT_REF if COHORT_NORM else []),
+        cohort=(COHORT_REF if COHORT_NORM else (LOG_COF if LOG1P else [])),
         seg=_SEG_INPUT
     output: out("perm", "perm{idx}", "{sample}", "{sample}_perm{idx}.qcat.bgz")
     params:

@@ -16,6 +16,13 @@ build_cohort_quantile_reference.py --match-sparsity reference). The default
 (composition scoring, --score-method kl) is unchanged; see
 docs/INDEPENDENT_SCORING.md.
 
+2026-12-23 (K. E. Hayer with Claude, co-created): --normalize-method
+log1p-tracks with --cohort-reference <cofactor TSV from build_log_cofactors.py>:
+the listed tracks (RNA by default) are transformed x -> log1p(x / c_i) before
+the composition is formed; c_i = the track's median nonzero bin value pooled
+over all samples of the sheet. The low-signal mask still uses the untransformed
+signal. Off unless asked for; the default scoring is unchanged.
+
 USAGE
 -----
     python3 bigwig_to_qcat.py \
@@ -1789,13 +1796,77 @@ def prob_matrix(signal_matrix, cohort_ref=None):
     return signals_to_prob(signal_matrix)
 
 
+def load_log1p_cofactors(tsv_path):
+    """(2026-12-23) Cofactor table from build_log_cofactors.py: one row per
+    track (track_index 1-based, track, cofactor, transform 1/0). Returns the
+    dict normalize_signal_matrix expects for method log1p-tracks:
+    {"log1p": True, "cofactor": array (n_tracks,), "transform": bool array,
+     "names": [...], "path": tsv_path}."""
+    rows = []
+    with open(tsv_path) as fh:
+        header = None
+        for line in fh:
+            if not line.strip() or line.startswith("#"):
+                continue
+            f = line.rstrip("\n").split("\t")
+            if header is None:
+                header = f
+                continue
+            rows.append(dict(zip(header, f)))
+    need = {"track_index", "track", "cofactor", "transform"}
+    if header is None or not need.issubset(header):
+        sys.exit("ERROR: %s is not a cofactor table from build_log_cofactors.py "
+                 "(needs columns %s)" % (tsv_path, ", ".join(sorted(need))))
+    rows.sort(key=lambda r: int(r["track_index"]))
+    idx = [int(r["track_index"]) for r in rows]
+    if idx != list(range(1, len(rows) + 1)):
+        sys.exit("ERROR: %s: track_index must run 1..n without gaps, got %s"
+                 % (tsv_path, idx))
+    def _num(v):
+        v = str(v).strip()
+        return float("nan") if v.upper() in ("NA", "NAN", "") else float(v)
+    cof = np.array([_num(r["cofactor"]) for r in rows], dtype=np.float64)
+    tr = np.array([r["transform"].strip() in ("1", "true", "True") for r in rows])
+    bad = tr & ~(cof > 0)
+    if bad.any():
+        sys.exit("ERROR: %s: transformed track(s) %s have a cofactor <= 0"
+                 % (tsv_path, [rows[i]["track"] for i in np.where(bad)[0]]))
+    if not tr.any():
+        sys.exit("ERROR: %s marks no track for the transform" % tsv_path)
+    return {"log1p": True, "cofactor": cof, "transform": tr,
+            "names": [r["track"] for r in rows], "path": tsv_path}
+
+
+def log1p_tracks_columns(signal_matrix, cohort_ref):
+    """(2026-12-23) x -> log1p(x / c_i) on the tracks marked for the
+    transform; the other tracks are returned unchanged. Negative values (none
+    after abs() of the negative strand) are clipped at 0 first. The number of
+    tracks must match the cofactor table."""
+    x = np.array(signal_matrix, dtype=np.float64, copy=True)
+    n = x.shape[1]
+    if n != len(cohort_ref["cofactor"]):
+        raise ValueError("log1p-tracks: the signal has %d tracks, the cofactor "
+                         "table %s has %d" % (n, cohort_ref.get("path"),
+                                              len(cohort_ref["cofactor"])))
+    for j in np.where(cohort_ref["transform"])[0]:
+        x[:, j] = np.log1p(np.clip(x[:, j], 0.0, None) / cohort_ref["cofactor"][j])
+    in_dtype = np.asarray(signal_matrix).dtype
+    return x.astype(in_dtype) if np.issubdtype(in_dtype, np.floating) else x
+
+
 def normalize_signal_matrix(signal_matrix, method="nonzero-quantile",
                             cohort_ref=None):
     """Apply the requested normalization method.
 
-    method "cohort-quantile" requires cohort_ref (n_states, L); the other
-    methods normalize within the sample across its tracks.
+    method "cohort-quantile" requires cohort_ref (n_states, L); method
+    "log1p-tracks" (2026-12-23) requires the dict of load_log1p_cofactors; the
+    other methods normalize within the sample across its tracks.
     """
+    if method == "log1p-tracks":
+        if not (isinstance(cohort_ref, dict) and cohort_ref.get("log1p")):
+            raise ValueError("log1p-tracks requires a cofactor table "
+                             "(--cohort-reference from build_log_cofactors.py)")
+        return log1p_tracks_columns(signal_matrix, cohort_ref)
     if method == "cohort-match":
         if not isinstance(cohort_ref, dict):
             raise ValueError("cohort-match requires a --match-sparsity reference")
@@ -3421,7 +3492,8 @@ def main():
     )
     parser.add_argument(
         "--normalize-method",
-        choices=["nonzero-quantile", "quantile", "cohort-quantile", "cohort-match"],
+        choices=["nonzero-quantile", "quantile", "cohort-quantile", "cohort-match",
+                 "log1p-tracks"],
         default="nonzero-quantile",
         help=(
             "Normalization method used with --normalize-tracks. Default: "
@@ -3429,7 +3501,11 @@ def main():
             "Use quantile for the legacy within-sample method, or "
             "cohort-quantile to map each track onto a COHORT-WIDE per-track "
             "reference (requires --cohort-reference), which equalizes "
-            "between-sample dynamic-range differences for the same assay."
+            "between-sample dynamic-range differences for the same assay. "
+            "log1p-tracks (2026-12-23): x -> log1p(x / c) on the tracks the "
+            "--cohort-reference cofactor TSV (build_log_cofactors.py) marks, "
+            "before the composition; the low-signal mask uses the untransformed "
+            "signal."
         ),
     )
     parser.add_argument(
@@ -3671,6 +3747,21 @@ def main():
                  "; independent-track scoring" if cohort_ref["indep"] else ""))
         if args.prior_strength and float(args.prior_strength) > 0 and cohort_ref["indep"]:
             print("  NOTE: --prior-strength is not used by --score-method indep.")
+    elif args.normalize_tracks and args.normalize_method == "log1p-tracks":
+        if not args.cohort_reference:
+            sys.exit("ERROR: --normalize-method log1p-tracks requires "
+                     "--cohort-reference <cofactor TSV from build_log_cofactors.py>.")
+        if args.score_method == "indep":
+            sys.exit("ERROR: --normalize-method log1p-tracks is for the "
+                     "composition scoring, not --score-method indep.")
+        cohort_ref = load_log1p_cofactors(args.cohort_reference)
+        print("  log1p transform: %s (cofactor table %s)"
+              % (", ".join("%s c=%.4g" % (nm, c) for nm, c, t in
+                           zip(cohort_ref["names"], cohort_ref["cofactor"],
+                               cohort_ref["transform"]) if t),
+                 args.cohort_reference))
+    elif args.normalize_method == "log1p-tracks":
+        sys.exit("ERROR: --normalize-method log1p-tracks needs --normalize-tracks.")
     elif args.normalize_method == "cohort-quantile":
         if not args.cohort_reference:
             sys.exit("ERROR: --normalize-method cohort-quantile requires "
