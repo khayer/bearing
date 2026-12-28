@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 # ----------------------------------------------------------------------
 # File     : cofactor_sweep.py
-# Version  : 1.0.0
-# Date     : 2026-12-27
+# Version  : 1.1.0
+# Date     : 2026-12-27 (1.1.0: --chrom all = genome-wide scoring without
+#            permutations; read works genome-wide, takes finished run
+#            folders with --extra, and uses the window rule of
+#            bigwig_correlation.py for the replicate agreement)
 # Authors  : Katharina E. Hayer (Nina) and Claude (Anthropic, Fable 5.2),
 #            co-created
 # ----------------------------------------------------------------------
@@ -43,7 +46,7 @@ import re
 import subprocess
 import sys
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 REAL = {"0.026": (0.02602420747, 0.02689639479)}   # the cofactors of the log-RNA run of 2026-12-23
 
 
@@ -62,7 +65,7 @@ def read_sheet(path):
 
 def cmd_run(a):
     sheet = read_sheet(a.sheet)
-    samples = a.samples.split(",")
+    samples = list(sheet) if a.samples == "all" else a.samples.split(",")
     for s in samples:
         if s not in sheet:
             sys.exit("ERROR: sample %s not in %s" % (s, a.sheet))
@@ -95,7 +98,8 @@ def cmd_run(a):
                     sys.exit("ERROR: missing BigWig %s" % b)
             cmd = ([sys.executable, scorer, "--bw"] + bws +
                    ["--sample-name", s, "--out", out, "--categories", a.categories,
-                    "--chrom-sizes", a.chrom_sizes, "--blacklist", a.blacklist, "--chroms", a.chrom,
+                    "--chrom-sizes", a.chrom_sizes, "--blacklist", a.blacklist] +
+                   ([] if a.chrom == "all" else ["--chroms", a.chrom]) + [
                     "--min-signal", "0.1", "--score-method", "kl", "--prior-strength", "1",
                     "--jobs", str(a.jobs)] + norm)
             print("scoring c=%s %s" % (c, s), flush=True)
@@ -106,67 +110,92 @@ def cmd_run(a):
     print("run done: %s" % a.out)
 
 
-def load_qcat(bp, path, nbins, np):
-    m = np.zeros((nbins, 6), dtype=np.float32)
+MAIN = re.compile(r"^chr([0-9]+|X)$")
+_L = {}
+
+
+def load_one(path):
+    """Per-track scores of one qcat as {chrom: array (bins, 6)} on the kept chromosomes."""
+    import numpy as np
+    bp = _L["bp"]
+    out = {c: np.zeros((n, 6), dtype=np.float32) for c, n in _L["nb"].items()}
     for chrom, start, end, tot, per in bp.parse_qcat(path, min_signal=float("-inf")):
+        m = out.get(chrom)
+        if m is None:
+            continue
         i = start // 200
-        if i < nbins:
+        if i < len(m):
             for k, v in per.items():
                 if 1 <= k <= 6:
                     m[i, k - 1] = v
-    return m
+    return np.concatenate([out[c] for c in _L["order"]])
 
 
 def cmd_read(a):
     import numpy as np
+    from multiprocessing import Pool
     from scipy.stats import spearmanr
     sys.path.insert(0, a.repo)
     import bearing_pvalue as bp
     sheet = read_sheet(a.sheet)
-    size = None
+    sizes = {}
     with open(a.chrom_sizes) as fh:
         for l in fh:
             f = l.split()
-            if f and f[0] == a.chrom:
-                size = int(f[1])
-    if size is None:
-        sys.exit("ERROR: %s not in %s" % (a.chrom, a.chrom_sizes))
-    nbins = size // 200 + 1
+            if len(f) >= 2 and (f[0] == a.chrom or (a.chrom == "all" and MAIN.match(f[0]))):
+                sizes[f[0]] = int(f[1])
+    if not sizes:
+        sys.exit("ERROR: no chromosome selected from %s" % a.chrom_sizes)
+    order = sorted(sizes)
+    step = 25                                    # 25 bins = 5 kb
+    nb = {c: (sizes[c] // 200 // step + 1) * step for c in order}     # whole 5 kb windows per chromosome
+    off, o = {}, 0
+    for c in order:
+        off[c] = o
+        o += nb[c]
+    _L.update(bp=bp, nb=nb, order=order)
     wins = []
     for spec in a.windows.split(","):
         nm, reg = spec.split("=")
         m = re.match(r"(\w+):(\d+)-(\d+)$", reg)
-        if m.group(1) != a.chrom:
-            sys.exit("ERROR: window %s is not on %s" % (spec, a.chrom))
-        wins.append((nm, int(m.group(2)) // 200, int(m.group(3)) // 200 + 1))
+        if m.group(1) not in off:
+            print("window %s skipped (chromosome not loaded)" % spec, file=sys.stderr)
+            continue
+        wins.append((nm, off[m.group(1)] + int(m.group(2)) // 200, off[m.group(1)] + int(m.group(3)) // 200 + 1))
     contrasts = [c.split(":") for c in a.contrasts.split(",")]
     names = ["ATAC", "RNA+", "RNA-", "CTCF", "Cohesin", "H3K27ac"]
-    step = 25                                    # 25 bins = 5 kb
-    out_rows = []
-    rep_rows = []
-    for c in a.cofactors.split(","):
-        d = os.path.join(a.out, "c_%s" % c)
+    sets = [(c, os.path.join(a.out, "c_%s" % c)) for c in a.cofactors.split(",") if c]
+    for spec in a.extra:
+        lab, folder = spec.split("=", 1)
+        sets.append((lab, folder))
+    out_rows, rep_rows = [], []
+    for c, d in sets:
+        have = [(s, cd) for s, (cd, _) in sheet.items() if os.path.exists(os.path.join(d, "%s.qcat.bgz" % s))]
+        if not have:
+            sys.exit("ERROR: no <sample>.qcat.bgz in %s" % d)
+        print("reading %s: %d samples from %s" % (c, len(have), d), file=sys.stderr, flush=True)
+        with Pool(min(a.jobs, len(have))) as pool:
+            mats = pool.map(load_one, [os.path.join(d, "%s.qcat.bgz" % s) for s, _ in have])
         cond = {}
-        for s, (cd, _) in sheet.items():
-            p = os.path.join(d, "%s.qcat.bgz" % s)
-            if os.path.exists(p):
-                cond.setdefault(cd, []).append(load_qcat(bp, p, nbins, np))
-        # replicate agreement
-        agree = np.full((len(cond), 6), np.nan)
-        for ci, (cd, mats) in enumerate(sorted(cond.items())):
-            if len(mats) != 2:
+        for (s, cd), m in zip(have, mats):
+            cond.setdefault(cd, []).append(m)
+        # replicate agreement: 5 kb sums; windows used = nonzero in at least one track of any sample
+        n5 = len(mats[0]) // step
+        w5 = {cd: [m.reshape(n5, step, 6).sum(axis=1) for m in ms] for cd, ms in cond.items()}
+        used = np.zeros(n5, dtype=bool)
+        for ms in w5.values():
+            for m in ms:
+                used |= (m != 0).any(axis=1)
+        for cd in sorted(w5):
+            if len(w5[cd]) != 2:
                 continue
-            n5 = nbins // step
-            w1 = mats[0][:n5 * step].reshape(n5, step, 6).sum(axis=1)
-            w2 = mats[1][:n5 * step].reshape(n5, step, 6).sum(axis=1)
-            for t in range(6):
-                nz = (w1[:, t] != 0) | (w2[:, t] != 0)
-                if nz.sum() > 100:
-                    agree[ci, t] = spearmanr(w1[nz, t], w2[nz, t])[0]
-        rep_rows.append((c, np.nanmean(agree, axis=0)))
+            v = [spearmanr(w5[cd][0][used, t], w5[cd][1][used, t])[0] for t in range(6)]
+            rep_rows.append((c, cd, v))
+        del w5
         for ca, cb in contrasts:
             if ca not in cond or cb not in cond:
-                sys.exit("ERROR: no scores for %s or %s under %s" % (ca, cb, d))
+                print("contrast %s:%s skipped for %s (samples missing)" % (ca, cb, c), file=sys.stderr)
+                continue
             diff = np.mean(cond[ca], axis=0) - np.mean(cond[cb], axis=0)
             l1 = np.abs(diff).sum(axis=1)
             tested = l1 >= a.floor
@@ -178,29 +207,35 @@ def cmd_read(a):
                 wt = w >= a.floor
                 if wt.any():
                     best = float(w.max())
-                    rank = nt - int(np.searchsorted(srt, best, "left"))      # bins >= best
-                    best_pct = 100.0 * max(rank, 1) / nt
+                    rank = max(nt - int(np.searchsorted(srt, best, "left")), 1)
                     ab = np.abs(diff[i0:i1][wt]).sum(axis=0)
                     sh = 100.0 * ab / ab.sum()
-                    out_rows.append((c, "%s_vs_%s" % (ca, cb), nm, nt, int(wt.sum()), "%.4f" % best_pct,
-                                     int((w >= top1).sum()), "%.1f" % sh[1], "%.1f" % sh[2]))
+                    out_rows.append((c, "%s_vs_%s" % (ca, cb), nm, nt, int(wt.sum()), rank,
+                                     "%.4f" % (100.0 * rank / nt), int((w >= top1).sum()),
+                                     "%.1f" % sh[1], "%.1f" % sh[2]))
                 else:
-                    out_rows.append((c, "%s_vs_%s" % (ca, cb), nm, nt, 0, "NA", 0, "NA", "NA"))
+                    out_rows.append((c, "%s_vs_%s" % (ca, cb), nm, nt, 0, "NA", "NA", 0, "NA", "NA"))
+        del cond, mats
     with open(os.path.join(a.out, "cofactor_sweep.summary.txt"), "w") as fh:
         def w(s=""):
             fh.write(s + "\n")
             print(s)
-        w("cofactor_sweep.py %s   chromosome %s, scores only (no p-values); floor %g" % (VERSION, a.chrom, a.floor))
-        w("LIMIT: background from this chromosome alone; ranks by score. Direction only.")
+        w("cofactor_sweep.py %s   chromosomes: %s (%d); scores only (no p-values); floor %g"
+          % (VERSION, a.chrom, len(order), a.floor))
+        w("LIMIT: ranks by score, no permutation null." + ("" if a.chrom == "all" else
+          " Background from this chromosome alone: direction only."))
         w()
-        w("cofactor\tcontrast\twindow\tchrom_tested\twin_tested\tbest_pct\tin_top1\tRNA+_share\tRNA-_share")
+        w("set\tcontrast\twindow\tbins_tested\twin_tested\tbest_rank\tbest_pct\tin_top1\tRNA+_share\tRNA-_share")
         for r in out_rows:
             w("\t".join(str(x) for x in r))
         w()
-        w("replicate agreement of the scores (Spearman, 5 kb sums, mean over conditions)")
-        w("cofactor\t" + "\t".join(names))
-        for c, v in rep_rows:
-            w(c + "\t" + "\t".join("%.3f" % x for x in v))
+        w("replicate agreement of the scores (Spearman of 5 kb sums; windows with a score in any track of any sample)")
+        w("set\tcondition\t" + "\t".join(names))
+        for c, cd, v in rep_rows:
+            w("%s\t%s\t" % (c, cd) + "\t".join("%.3f" % x for x in v))
+        for c in dict.fromkeys(r[0] for r in rep_rows):
+            v = np.mean([r[2] for r in rep_rows if r[0] == c], axis=0)
+            w("%s\tMEAN\t" % c + "\t".join("%.3f" % x for x in v))
 
 
 def main():
@@ -218,14 +253,19 @@ def main():
     r.add_argument("--base-dir", required=True, help="data_dir of the workflow config")
     r.add_argument("--categories", required=True)
     r.add_argument("--blacklist", required=True)
-    r.add_argument("--samples", default="DN_rep1,DN_rep2,EbKO_rep1,EbKO_rep2,DP_rep1,DP_rep2")
+    r.add_argument("--samples", default="DN_rep1,DN_rep2,EbKO_rep1,EbKO_rep2,DP_rep1,DP_rep2",
+                   help="comma list, or all")
     r.add_argument("--jobs", type=int, default=8)
     r.add_argument("--force", action="store_true")
     d = sub.choices["read"]
     d.add_argument("--contrasts", default="DN:EbKO,DN:DP")
     d.add_argument("--windows", default="dj_rc=chr6:41500000-41551500,cd4=chr6:124835319-124917623,"
-                                        "cd8a=chr6:71301306-71451292,gapdh=chr6:125152671-125178991")
+                                        "cd8a=chr6:71301306-71451292,gapdh=chr6:125152671-125178991,"
+                                        "actb=chr5:142895429-142914439,emc7=chr2:112416251-112507459")
     d.add_argument("--floor", type=float, default=0.5)
+    d.add_argument("--extra", action="append", default=[], metavar="LABEL=FOLDER",
+                   help="a finished run folder with <sample>.qcat.bgz, read like a cofactor set")
+    d.add_argument("--jobs", type=int, default=4)
     a = ap.parse_args()
     (cmd_run if a.cmd == "run" else cmd_read)(a)
 
