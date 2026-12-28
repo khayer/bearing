@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 # ----------------------------------------------------------------------
 # File     : bigwig_correlation.py
-# Version  : 1.1.0
-# Date     : 2026-12-27 (1.1.0: --qcat-results correlates the per-track
+# Version  : 1.2.0
+# Date     : 2026-12-28 (1.2.0: --autosomes keeps chr1-19 only; a
+#            <prefix>.chromstats.npz with per-chromosome rank sums and
+#            cross-products is written, from which sample_grouping.py makes
+#            chromosome-bootstrap intervals; 1.1.0: --qcat-results correlates the per-track
 #            BEARING SCORES of a finished run instead of the input BigWigs;
 #            1.0.1: relative BigWig paths resolve against --base-dir)
 # Authors  : Katharina E. Hayer (Nina) and Claude (Anthropic, Fable 5.2),
@@ -13,7 +16,8 @@
 #
 # Reads the sheet (columns sample, condition, bw; bw = comma-separated
 # BigWig paths in panel order; relative paths as in the pipeline, see resolve), takes the mean signal
-# in fixed windows over chr1-19 and chrX (absolute value, so the minus-strand
+# in fixed windows over chr1-19 and chrX (chr1-19 only with --autosomes;
+# absolute value, so the minus-strand
 # RNA track counts as signal), drops windows that are zero in every track,
 # and writes
 #   <prefix>.spearman.tsv   Spearman correlation, all tracks against all
@@ -21,6 +25,10 @@
 #   <prefix>.summary.txt    the numbers to quote (see below)
 #   <prefix>.heatmap.pdf / .png  clustered Spearman heatmap with two colour
 #                           bars (assay, condition)
+#   <prefix>.chromstats.npz per chromosome: number of windows, sum of the
+#                           (genome-wide) ranks of every track and their
+#                           cross-product matrix; the Spearman matrix of any
+#                           set of chromosomes follows from these sums
 # Summary: mean correlation of track pairs by kind (same assay and same
 # condition = replicates; same assay, other condition; other assay, same
 # sample or condition; other assay, other condition), the nearest neighbour
@@ -233,6 +241,8 @@ def main():
                          "the workflow config (default: tried two and one level above the sheet)")
     ap.add_argument("--bin-size", type=int, default=5000)
     ap.add_argument("--exact", action="store_true", help="read full-resolution data (slower)")
+    ap.add_argument("--autosomes", action="store_true",
+                    help="chr1-19 only (default: chr1-19 and chrX, as in 1.0.x / 1.1.0)")
     ap.add_argument("--out", required=True, help="output prefix")
     a = ap.parse_args()
 
@@ -240,7 +250,8 @@ def main():
     if bool(a.sheet) == bool(a.qcat_results):
         sys.exit("give exactly one of --sheet and --qcat-results")
     what = "BEARING scores" if a.qcat_results else "Input BigWigs"
-    keep = ["chr%d" % i for i in range(1, 20)] + ["chrX"]
+    keep = ["chr%d" % i for i in range(1, 20)] + ([] if a.autosomes else ["chrX"])
+    chrom_text = "chr1-19" if a.autosomes else "chr1-19 and chrX"
     chroms = read_chroms(a.chrom_sizes, keep)
     if not chroms:
         sys.exit("no chr1-19 / chrX in the chrom sizes file")
@@ -288,18 +299,37 @@ def main():
             cols.append(track_vector(p, chroms, a.bin_size, a.exact))
             print("  read %2d/%d %s" % (k + 1, n, os.path.basename(p)), flush=True)
         x = np.column_stack(cols)
+    chrom_names = [c for c, length in chroms if length // a.bin_size >= 1]
+    chrom_id = np.concatenate([np.full(length // a.bin_size, k, dtype=np.int32)
+                               for k, (c, length) in enumerate(
+                                   [(c, l) for c, l in chroms if l // a.bin_size >= 1])])
+    if len(chrom_id) != x.shape[0]:
+        sys.exit("internal error: %d windows but %d chromosome labels" % (x.shape[0], len(chrom_id)))
     nz = (x != 0).any(axis=1)
     x = x[nz]
+    chrom_id = chrom_id[nz]
     frac_nonzero = (x != 0).mean(axis=0)
     constant = [labels[j] for j in range(n) if np.ptp(x[:, j]) == 0]
     if constant:
         sys.exit("track(s) without any signal: " + "; ".join(constant))
 
-    spear = np.corrcoef(rank_columns(x), rowvar=False)
+    ranks = rank_columns(x)
+    spear = np.corrcoef(ranks, rowvar=False)
     pear = np.corrcoef(np.log1p(np.abs(x)), rowvar=False)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     write_matrix(a.out + ".spearman.tsv", labels, spear)
     write_matrix(a.out + ".pearson_log1p.tsv", labels, pear)
+    # per-chromosome sufficient statistics of the genome-wide ranks (1.2.0)
+    cs_n, cs_sum, cs_cross = [], [], []
+    for k in range(len(chrom_names)):
+        rk = ranks[chrom_id == k]
+        cs_n.append(rk.shape[0])
+        cs_sum.append(rk.sum(axis=0))
+        cs_cross.append(rk.T @ rk)
+    np.savez(a.out + ".chromstats.npz", labels=np.array(labels), chroms=np.array(chrom_names),
+             n=np.array(cs_n, dtype=np.int64), sums=np.array(cs_sum), cross=np.array(cs_cross),
+             what=np.array(what), bin_size=np.array(a.bin_size))
+    del ranks
 
     from scipy.cluster.hierarchy import linkage, fcluster, leaves_list
     from scipy.spatial.distance import squareform
@@ -345,10 +375,10 @@ def main():
 
     with open(a.out + ".summary.txt", "w") as fh:
         w = lambda s="": fh.write(s + "\n")
-        w("bigwig_correlation.py 1.1.0   %s" % what)
+        w("bigwig_correlation.py 1.2.0   %s" % what)
         w("source: %s" % os.path.abspath(a.qcat_results or a.sheet))
-        w("tracks: %d (%d samples x %d assays); window %d bp; %s; chr1-19 and chrX" % (
-            n, len(rows), len(names), a.bin_size, how))
+        w("tracks: %d (%d samples x %d assays); window %d bp; %s; %s" % (
+            n, len(rows), len(names), a.bin_size, how, chrom_text))
         w("windows used (nonzero in at least one track): %d of %d" % (int(nz.sum()), len(nz)))
         w()
         w("Spearman correlation of track pairs, by kind of pair")

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 # ----------------------------------------------------------------------
 # File     : sample_grouping.py
-# Version  : 1.0.0
-# Date     : 2026-12-28
+# Version  : 1.1.0
+# Date     : 2026-12-28 (1.1.0: reads the <prefix>.chromstats.npz of
+#            bigwig_correlation.py 1.2.0 and adds a chromosome bootstrap and
+#            leave-one-chromosome-out ranges; 1.0.0: matrices only)
 # Authors  : Katharina E. Hayer (Nina) and Claude (Anthropic, Fable 5.2),
 #            co-created
 # ----------------------------------------------------------------------
@@ -10,51 +12,63 @@
 #
 # Question (Nina, 2026-12-28): is it a strength of BEARING that samples made
 # of libraries from different labs and assay types still have replicates
-# that are more like each other than like another condition? The replicate
-# agreement of the scores is carried mostly by RNA, so the claim is only
-# worth making if it survives leaving RNA out.
+# that are more like each other than like another condition?
 #
-# Input: the <prefix>.spearman.tsv matrices that bigwig_correlation.py
-# (1.0.1 / 1.1.0) already wrote: Spearman correlation between all tracks
-# (labels "SAMPLE | ASSAY"), for the input BigWigs and for the per-track
-# scores of a run. Nothing is recomputed from BigWigs or score files.
+# Input, either kind, any number of files:
+#   <prefix>.spearman.tsv    Spearman matrix of bigwig_correlation.py (labels
+#                            "SAMPLE | ASSAY"); point estimates only
+#   <prefix>.chromstats.npz  per-chromosome rank sums and cross-products of
+#                            bigwig_correlation.py 1.2.0; point estimates
+#                            (identical to the matrix) plus intervals
+# Nothing is recomputed from BigWigs or score files.
 #
 # Method: for a set of assays, the similarity of two samples is the MEAN
 # over the assays of the set of the Spearman correlation of that assay
 # between the two samples (every assay has one vote; no assay can dominate
 # by magnitude). Track sets: all assays; without RNA; RNA only; without RNA
-# and ATAC; every assay alone. For every matrix and track set:
+# and ATAC; every assay alone. For every input and track set:
 #   nn_rep        samples whose nearest neighbour is their own replicate
 #   margin_pos    conditions whose replicate similarity is higher than the
 #                 similarity of either replicate to any sample of another
-#                 condition
+#                 condition (margin = replicate r minus the best such r)
 #   nn_merged     as nn_rep, with the conditions of --merge counted as ONE
 #                 group (default DN,EbKO: the two differ only around Tcrb,
 #                 so they are not expected to separate genome-wide)
-#   mean_rep, mean_between   mean similarity of replicate pairs / of pairs
-#                 from different conditions
-#   ari_cond, ari_merged     adjusted Rand index of an average-linkage tree
-#                 cut into as many groups as there are conditions / merged
-#                 groups (1 = same grouping, 0 = chance); needs scipy
+#   mean_rep, mean_between, ari_cond, ari_merged  as in 1.0.0 (ARI needs scipy)
 # By chance a sample's nearest neighbour is its replicate in 1 of 9 cases.
 #
-# EXPECTATIONS, fixed before any real output was seen (2026-12-28):
-#   "Grouping by condition does not depend on RNA" holds if, on the SCORES
-#   and the track set no_RNA, nn_merged is at least 9 of 10 samples and
-#   pro-B and 3T3 both have a positive margin. It is "RNA-led" if nn_merged
-#   is below 6 of 10 or pro-B has a negative margin. In between: "partly".
-#   Pro-B is the case that tests labs: its two replicates use libraries of
-#   different labs for CTCF, cohesin and H3K27ac. In DN, EbKO, DP and 3T3
-#   both replicates of a track mostly come from one lab or batch, so pairing
-#   there cannot tell condition from batch.
+# Intervals (npz input only). Windows next to each other are correlated, so
+# windows are not resampled; CHROMOSOMES are. The ranks stay the genome-wide
+# ranks; for a resample the correlation is recomputed from the summed
+# per-chromosome statistics.
+#   bootstrap     --boot resamples (default 2000, seed 1) of the chromosomes
+#                 with replacement: median and 2.5 / 97.5 percentiles of
+#                 nn_merged and of every margin, share of resamples with
+#                 nn_merged of at least n-1 and of n, share with margin > 0
+#   leave one out each chromosome left out once: smallest and largest value
 #
-# Reads the matrices only; writes <out>.summary.tsv, <out>.detail.tsv and
-# <out>.nearest.tsv (nearest neighbour of every sample per track set).
-# ASCII only. Needs numpy; scipy only for the two ARI columns.
+# EXPECTATIONS, fixed 2026-12-28.
+# (a) Before the first real output (1.0.0, chr1-19 and X): "holds without
+#     RNA" if, on the SCORES and no_RNA, nn_merged is at least 9 of 10 and
+#     pro-B and 3T3 have a positive margin; "RNA-led" if nn_merged is below
+#     6 of 10 or pro-B has a negative margin. Result of that run: met
+#     (10 of 10; pro-B +0.017), but pro-B negative on no_RNA_no_ATAC.
+# (b) Before the autosome run with intervals, for the sentence in the paper:
+#     - "the nearest neighbour of every sample was a sample of the same
+#       biological group" stands if, for the input AND the scores, no_RNA has
+#       nn_merged = 10 of 10 at the point estimate and at least 9 of 10 in
+#       95% or more of the resamples. If not, give the count and its range.
+#     - "the two pro-B replicates were not each other's nearest neighbours"
+#       (no_RNA_no_ATAC) stands if the pro-B margin is negative at the point
+#       estimate. If its 95% interval includes zero, say "not reliably".
+#     - No claim rests on the pro-B margin of no_RNA (0.017 in run (a)).
+#
+# Reads only; writes <out>.summary.tsv, .detail.tsv, .nearest.tsv and, with
+# npz input, .bootstrap.tsv. ASCII only. Needs numpy; scipy for the ARI.
 #
 # Usage:
-#   python3 sample_grouping.py A.spearman.tsv B.spearman.tsv ... \
-#       [--merge DN,EbKO] [--sheet samples.tsv] --out folder/grouping
+#   python3 sample_grouping.py A.chromstats.npz B.spearman.tsv ... \
+#       [--merge DN,EbKO] [--sheet samples.tsv] [--boot 2000] --out folder/grouping
 import argparse
 import os
 import re
@@ -62,12 +76,12 @@ import sys
 
 import numpy as np
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 
 def read_matrix(path):
-    """Returns (labels, matrix) or None when the file is not a
-    bigwig_correlation.py matrix (labels 'SAMPLE | ASSAY')."""
+    """(labels, matrix) or None when the file is not a bigwig_correlation.py
+    matrix (labels 'SAMPLE | ASSAY')."""
     with open(path) as fh:
         hd = fh.readline().rstrip("\n").split("\t")
         if len(hd) < 3 or not all(" | " in h for h in hd[1:]):
@@ -83,6 +97,18 @@ def read_matrix(path):
     if m.shape != (len(labels), len(labels)):
         sys.exit("ERROR: %s: matrix is %s for %d labels" % (path, m.shape, len(labels)))
     return labels, m
+
+
+def corr_from(st, w):
+    """Correlation of the ranks over the chromosomes weighted by w (counts)."""
+    w = np.asarray(w, dtype=float)
+    n = float((w * st["n"]).sum())
+    s = np.tensordot(w, st["sums"], axes=1)
+    c = np.tensordot(w, st["cross"], axes=1)
+    cov = c - np.outer(s, s) / n
+    d = np.sqrt(np.clip(np.diag(cov), 0, None))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return cov / np.outer(d, d)
 
 
 def adjusted_rand(a, b):
@@ -118,13 +144,50 @@ def tree_ari(sim, groups):
     return adjusted_rand(fcluster(z, k, "maxclust"), [sorted(set(groups)).index(g) for g in groups])
 
 
+def metrics(m, dz, full):
+    """Per track set: counts and margins from the track-by-track matrix m."""
+    out = {}
+    n = len(dz["samples"])
+    cond, grp = dz["cond"], dz["grp"]
+    for name, xs in dz["sets"]:
+        sim = np.mean([m[np.ix_(dz["idx"][x], dz["idx"][x])] for x in xs], axis=0)
+        off = sim.copy()
+        np.fill_diagonal(off, -np.inf)
+        nn = off.argmax(axis=1)
+        r = {"nn_rep": int(sum(cond[i] == cond[j] for i, j in enumerate(nn))),
+             "nn_mrg": int(sum(grp[i] == grp[j] for i, j in enumerate(nn))), "margin": {}}
+        rep = []
+        for c in dz["conds"]:
+            mem, oth = dz["mem"][c], dz["oth"][c]
+            if len(mem) < 2 or not oth:
+                continue
+            rr = float(np.mean([sim[i, j] for i in mem for j in mem if i < j]))
+            sub = sim[np.ix_(mem, oth)]
+            k = int(sub.argmax())
+            bi, bj = mem[k // len(oth)], oth[k % len(oth)]
+            bo = float(sim[bi, bj])
+            rep.append(rr)
+            r["margin"][c] = (rr - bo, rr, bo, bi, bj)
+        if full:
+            r["nn"] = nn
+            r["sim"] = sim
+            r["mean_rep"] = float(np.mean(rep))
+            r["mean_btw"] = float(np.mean([sim[i, j] for i in range(n) for j in range(i + 1, n) if cond[i] != cond[j]]))
+            r["ari_cond"] = tree_ari(sim, cond)
+            r["ari_mrg"] = tree_ari(sim, grp)
+        out[name] = r
+    return out
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Sample grouping by condition with and without RNA, from bigwig_correlation.py matrices")
-    ap.add_argument("matrices", nargs="+", help="<prefix>.spearman.tsv files of bigwig_correlation.py")
+    ap = argparse.ArgumentParser(description="Sample grouping by condition with and without RNA, from bigwig_correlation.py output")
+    ap.add_argument("inputs", nargs="+", help="<prefix>.chromstats.npz and / or <prefix>.spearman.tsv files")
     ap.add_argument("--merge", default="DN,EbKO", help="conditions counted as one group in nn_merged (empty: none)")
     ap.add_argument("--sheet", default=None, help="optional sample sheet (columns sample, condition)")
     ap.add_argument("--rna-regex", default="RNA")
     ap.add_argument("--atac-regex", default="ATAC")
+    ap.add_argument("--boot", type=int, default=2000)
+    ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--out", required=True, help="output prefix")
     a = ap.parse_args()
 
@@ -139,41 +202,46 @@ def main():
     merge = [c for c in a.merge.split(",") if c]
 
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    summ = [["matrix", "track_set", "assays", "nn_rep", "margin_pos", "nn_merged", "mean_rep", "mean_between",
+    summ = [["input", "track_set", "assays", "nn_rep", "margin_pos", "nn_merged", "mean_rep", "mean_between",
              "ari_cond", "ari_merged", "lowest_margin"]]
-    det = [["matrix", "track_set", "condition", "replicate_r", "best_other_r", "best_other_pair", "margin"]]
-    nnl = [["matrix", "track_set", "sample", "nearest", "r", "nearest_is_replicate"]]
+    det = [["input", "track_set", "condition", "replicate_r", "best_other_r", "best_other_pair", "margin"]]
+    nnl = [["input", "track_set", "sample", "nearest", "r", "nearest_is_replicate"]]
+    boo = [["input", "track_set", "quantity", "point", "boot_median", "boot_2.5", "boot_97.5", "share", "loo_min", "loo_max"]]
     print("# sample_grouping.py %s; similarity = mean over the assays of a set of the per-assay Spearman" % VERSION)
     print("# between two samples; merged group: %s" % ("+".join(merge) if merge else "none"))
     used = 0
-    for path in a.matrices:
-        got = read_matrix(path)
-        if got is None:
-            print("# skipped (not a 'SAMPLE | ASSAY' matrix): %s" % path)
-            continue
-        labels, m = got
+    for path in a.inputs:
+        st = None
+        if path.endswith(".npz"):
+            z = np.load(path, allow_pickle=False)
+            labels = [str(x) for x in z["labels"]]
+            st = {"n": z["n"].astype(float), "sums": z["sums"].astype(float), "cross": z["cross"].astype(float),
+                  "chroms": [str(x) for x in z["chroms"]]}
+            m = corr_from(st, np.ones(len(st["n"])))
+        else:
+            got = read_matrix(path)
+            if got is None:
+                print("# skipped (not a 'SAMPLE | ASSAY' matrix): %s" % path)
+                continue
+            labels, m = got
         samp = [l.split(" | ")[0] for l in labels]
         assay = [l.split(" | ")[1] for l in labels]
         samples = list(dict.fromkeys(samp))
         assays = list(dict.fromkeys(assay))
-        idx = {(s, x): k for k, (s, x) in enumerate(zip(samp, assay))}
-        if len(idx) != len(samples) * len(assays):
+        pos = {(s, x): k for k, (s, x) in enumerate(zip(samp, assay))}
+        if len(pos) != len(samples) * len(assays):
             print("# skipped (not every sample has every assay): %s" % path)
             continue
         cond = []
         for s in samples:
             mm = re.match(r"^(.+?)_rep[0-9]+$", s)
             cond.append(cond_of.get(s, mm.group(1) if mm else s))
-        grp = ["+".join(merge) if (c in merge and len(merge) > 1) else c for c in cond]
-        n = len(samples)
         if max(cond.count(c) for c in set(cond)) < 2:
             print("# skipped (no condition with two samples): %s" % path)
             continue
         used += 1
-        per = {}
-        for x in assays:
-            k = [idx[(s, x)] for s in samples]
-            per[x] = m[np.ix_(k, k)]
+        n = len(samples)
+        grp = ["+".join(merge) if (c in merge and len(merge) > 1) else c for c in cond]
         rna = [x for x in assays if re.search(a.rna_regex, x, re.I)]
         non = [x for x in assays if x not in rna]
         non2 = [x for x in non if not re.search(a.atac_regex, x, re.I)]
@@ -183,52 +251,69 @@ def main():
         if non2 and len(non2) < len(non):
             sets.append(("no_RNA_no_ATAC", non2))
         sets += [("only:" + x, [x]) for x in assays]
+        conds = list(dict.fromkeys(cond))
+        dz = {"samples": samples, "cond": cond, "grp": grp, "sets": sets, "conds": conds,
+              "idx": {x: [pos[(s, x)] for s in samples] for x in assays},
+              "mem": {c: [i for i in range(n) if cond[i] == c] for c in conds},
+              "oth": {c: [i for i in range(n) if cond[i] != c] for c in conds}}
         lab = path
-        print("\n# matrix %s: %d tracks = %d samples x %d assays; conditions: %s" % (
-            lab, len(labels), n, len(assays), ", ".join(dict.fromkeys(cond))))
+        where = ("%d chromosomes: %s" % (len(st["chroms"]), ",".join(st["chroms"]))) if st else "matrix file, no intervals"
+        print("\n# input %s: %d tracks = %d samples x %d assays; conditions: %s; %s" % (
+            lab, len(labels), n, len(assays), ", ".join(conds), where))
+        pt = metrics(m, dz, True)
         print("\t".join(summ[0][1:]))
         for name, xs in sets:
-            sim = np.mean([per[x] for x in xs], axis=0)
-            off = sim.copy()
-            np.fill_diagonal(off, -np.inf)
-            nn = off.argmax(axis=1)
-            nn_rep = sum(cond[i] == cond[j] for i, j in enumerate(nn))
-            nn_mrg = sum(grp[i] == grp[j] for i, j in enumerate(nn))
-            for i, j in enumerate(nn):
-                nnl.append([lab, name, samples[i], samples[j], "%.3f" % sim[i, j], "yes" if cond[i] == cond[j] else "no"])
-            rep, btw, margins = [], [], []
-            for c in dict.fromkeys(cond):
-                mem = [i for i in range(n) if cond[i] == c]
-                oth = [i for i in range(n) if cond[i] != c]
-                if len(mem) < 2 or not oth:
-                    continue
-                rr = float(np.mean([sim[i, j] for i in mem for j in mem if i < j]))
-                bi, bj = max(((i, j) for i in mem for j in oth), key=lambda t: sim[t[0], t[1]])
-                bo = float(sim[bi, bj])
-                rep.append(rr)
-                margins.append((rr - bo, c))
-                det.append([lab, name, c, "%.3f" % rr, "%.3f" % bo, "%s ~ %s" % (samples[bi], samples[bj]), "%.3f" % (rr - bo)])
-            for i in range(n):
-                for j in range(i + 1, n):
-                    if cond[i] != cond[j]:
-                        btw.append(sim[i, j])
-            lo = min(margins)
-            row = [lab, name, ",".join(xs), "%d/%d" % (nn_rep, n), "%d/%d" % (sum(mg > 0 for mg, _ in margins), len(margins)),
-                   "%d/%d" % (nn_mrg, n), "%.3f" % np.mean(rep), "%.3f" % np.mean(btw),
-                   "%.2f" % tree_ari(sim, cond), "%.2f" % tree_ari(sim, grp), "%.3f (%s)" % lo]
+            r = pt[name]
+            mg = [(v[0], c) for c, v in r["margin"].items()]
+            row = [lab, name, ",".join(xs), "%d/%d" % (r["nn_rep"], n), "%d/%d" % (sum(v > 0 for v, _ in mg), len(mg)),
+                   "%d/%d" % (r["nn_mrg"], n), "%.3f" % r["mean_rep"], "%.3f" % r["mean_btw"],
+                   "%.2f" % r["ari_cond"], "%.2f" % r["ari_mrg"], "%.3f (%s)" % min(mg)]
             summ.append(row)
             print("\t".join(row[1:]))
+            for i, j in enumerate(r["nn"]):
+                nnl.append([lab, name, samples[i], samples[j], "%.3f" % r["sim"][i, j], "yes" if cond[i] == cond[j] else "no"])
+            for c, (d, rr, bo, bi, bj) in r["margin"].items():
+                det.append([lab, name, c, "%.3f" % rr, "%.3f" % bo, "%s ~ %s" % (samples[bi], samples[bj]), "%.3f" % d])
+        show = [s for s, _ in sets if s in ("all", "no_RNA", "RNA_only", "no_RNA_no_ATAC")]
         print("# per condition, track sets no_RNA and no_RNA_no_ATAC: replicate r, best r to another condition, margin")
         for r in det[1:]:
             if r[0] == lab and r[1] in ("no_RNA", "no_RNA_no_ATAC"):
                 print("\t".join(r[1:]))
+        if st is None:
+            continue
+        k = len(st["n"])
+        rng = np.random.default_rng(a.seed)
+        bs = [metrics(corr_from(st, np.bincount(rng.integers(0, k, k), minlength=k)), dz, False) for _ in range(a.boot)]
+        lo = [metrics(corr_from(st, np.array([0.0 if j == i else 1.0 for j in range(k)])), dz, False) for i in range(k)]
+        print("# chromosome bootstrap (%d resamples of %d chromosomes, seed %d) and leave-one-chromosome-out" % (a.boot, k, a.seed))
+        print("\t".join(boo[0][1:]))
+        for name in show:
+            for key, text in (("nn_mrg", "nn_merged"), ("nn_rep", "nn_rep")):
+                b = np.array([x[name][key] for x in bs], dtype=float)
+                l = [x[name][key] for x in lo]
+                share = "%.3f at least %d; %.3f all %d" % ((b >= n - 1).mean(), n - 1, (b == n).mean(), n)
+                row = [lab, name, text, "%d/%d" % (pt[name][key], n), "%g" % np.median(b), "%g" % np.percentile(b, 2.5),
+                       "%g" % np.percentile(b, 97.5), share, "%d" % min(l), "%d" % max(l)]
+                boo.append(row)
+                print("\t".join(row[1:]))
+            for c in pt[name]["margin"]:
+                b = np.array([x[name]["margin"][c][0] for x in bs])
+                l = [x[name]["margin"][c][0] for x in lo]
+                row = [lab, name, "margin " + c, "%.3f" % pt[name]["margin"][c][0], "%.3f" % np.median(b),
+                       "%.3f" % np.percentile(b, 2.5), "%.3f" % np.percentile(b, 97.5),
+                       "%.3f positive" % (b > 0).mean(), "%.3f" % min(l), "%.3f" % max(l)]
+                boo.append(row)
+                print("\t".join(row[1:]))
     if not used:
-        sys.exit("ERROR: no usable matrix among the %d files given" % len(a.matrices))
-    for suffix, rows in ((".summary.tsv", summ), (".detail.tsv", det), (".nearest.tsv", nnl)):
+        sys.exit("ERROR: no usable input among the %d files given" % len(a.inputs))
+    outs = [(".summary.tsv", summ), (".detail.tsv", det), (".nearest.tsv", nnl)]
+    if len(boo) > 1:
+        outs.append((".bootstrap.tsv", boo))
+    for suffix, rows in outs:
         with open(a.out + suffix, "w") as fh:
             for r in rows:
                 fh.write("\t".join(r) + "\n")
-    print("\n# written: %s.summary.tsv, .detail.tsv, .nearest.tsv" % a.out)
+    print("\n# written: %s%s" % (a.out, ", ".join(s for s, _ in outs)))
 
 
 if __name__ == "__main__":
