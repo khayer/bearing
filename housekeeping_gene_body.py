@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ----------------------------------------------------------------------
 # File     : housekeeping_gene_body.py
-# Version  : 1.0.0
+# Version  : 1.0.1
 # Date     : 2026-12-28
 # Authors  : Katharina E. Hayer (Nina) and Claude (Anthropic, Fable 5.2),
 #            co-created
@@ -15,20 +15,44 @@
 #       maximum (pyBigWig; missing coverage counts as 0; the RNAseq - track
 #       is reported as a positive number);
 #   (2) for every p-value table given with --stats: bins of the gene body
-#       that were tested, bins with p < 0.05 and the smallest p.
+#       that were tested, bins with p < 0.05, the smallest p, and (new in
+#       1.0.1) the bins that are BH-significant and the smallest adjusted p.
+#       BH is recomputed here over the kept chromosomes only (--keep-regex,
+#       default autosomes chr1..chrN, the decision of 2026-12-28), with the
+#       same arithmetic as bearing_pvalue.py / filter_main_chroms.py. The
+#       genome-wide BH count of each table is printed as a check.
+# 1.0.1: bins_in_body now counts the bins whose start lies in the gene body
+#       (1.0.0 printed length // bin, which could be one less than 'tested').
+#       A bin belongs to a gene when its start is inside the body.
 # and prints, per gene and track, the largest over smallest condition mean.
-# Reads only. ASCII only. Needs pyBigWig.
+# Reads only. ASCII only. Needs pyBigWig and numpy.
 #
 # Usage:
 #   python3 housekeeping_gene_body.py --sheet S --base-dir D --gtf G \
 #       [--genes Gapdh,Actb,Emc7,Tbp,Sdha,Ppia] [--names ATAC,RNA+,...] \
-#       [--stats run/pvalue/diff_DN_vs_DP.stats.tsv ...] > out.tsv
+#       [--stats run/pvalue/diff_DN_vs_DP.stats.tsv ...] \
+#       [--keep-regex '^chr[0-9]+$'] [--fdr 0.05] [--bin 200] > out.tsv
 import argparse
 import os
 import re
 import sys
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
+
+
+def bh_adjust(pvals):
+    """Benjamini-Hochberg adjusted p, as bearing_pvalue.py bh_fdr."""
+    import numpy as np
+    n = len(pvals)
+    if n == 0:
+        return np.zeros(0)
+    order = np.argsort(pvals)
+    ranks = np.empty(n, dtype=np.int64)
+    ranks[order] = np.arange(1, n + 1)
+    adj = np.minimum(1.0, pvals * n / ranks)
+    srt = np.minimum.accumulate(adj[order][::-1])[::-1]
+    adj[order] = srt
+    return adj
 
 
 def read_sheet(path):
@@ -77,6 +101,10 @@ def main():
     ap.add_argument("--genes", default="Gapdh,Actb,Emc7,Tbp,Sdha,Ppia")
     ap.add_argument("--names", default="ATAC,RNA+,RNA-,CTCF,Cohesin,H3K27ac")
     ap.add_argument("--stats", nargs="*", default=[])
+    ap.add_argument("--keep-regex", default="^chr[0-9]+$",
+                    help="chromosomes kept before BH (default: autosomes)")
+    ap.add_argument("--fdr", type=float, default=0.05)
+    ap.add_argument("--bin", type=int, default=200)
     a = ap.parse_args()
     import pyBigWig
     sheet = read_sheet(a.sheet)
@@ -135,10 +163,14 @@ def main():
             lo = min(cm)
             print("\t".join([g, n] + ["%.4g" % v for v in cm] + ["%.2f" % (max(cm) / lo) if lo > 0 else "NA"]))
     if a.stats:
-        print("\n# p-value tables: bins of the gene body tested, with p < 0.05, smallest p")
-        print("table\tgene\tbins_in_body\ttested\tp_lt_0.05\tmin_p")
+        import numpy as np
+        keep = re.compile(a.keep_regex)
+        print("\n# p-value tables: bins of the gene body (bin start inside the body) that were tested,")
+        print("# with p < 0.05, smallest p, BH-significant at %g and smallest adjusted p;" % a.fdr)
+        print("# BH recomputed over chromosomes matching %s" % a.keep_regex)
+        rows = []
         for path in a.stats:
-            acc = {g: [0, 0, 1.0] for g in body}
+            pv, hits = [], []
             with open(path) as fh:
                 hd = fh.readline().rstrip("\n").split("\t")
                 try:
@@ -147,19 +179,34 @@ def main():
                     sys.exit("ERROR: %s lacks chrom / start / pval in its header (has: %s)" % (path, ",".join(hd[:12])))
                 for l in fh:
                     f = l.rstrip("\n").split("\t")
-                    for g, (c, st, en, _) in body.items():
-                        if f[ic] == c and st <= int(f[isx]) < en:
-                            p = float(f[ip])
-                            acc[g][0] += 1
-                            acc[g][1] += p < 0.05
-                            acc[g][2] = min(acc[g][2], p)
+                    c = f[ic]
+                    if not keep.match(c):
+                        continue
+                    k = len(pv)
+                    pv.append(float(f[ip]))
+                    x = int(f[isx])
+                    for g, (gc, st, en, _) in body.items():
+                        if c == gc and st <= x < en:
+                            hits.append((g, k))
+            pv = np.array(pv, dtype=float)
+            adj = bh_adjust(pv)
             lab = os.path.basename(os.path.dirname(os.path.dirname(path))) + "/" + os.path.basename(path)
+            print("# check %s: %d tested bins kept, %d BH-significant genome-wide" % (lab, len(pv), int((adj <= a.fdr).sum())))
             for g in genes:
-                if g in body:
-                    c, st, en, _ = body[g]
-                    t, k, mp = acc[g]
-                    print("\t".join([lab, g, str((en - st) // 200), str(t), str(k), ("%.3g" % mp) if t else "NA"]))
-
+                if g not in body:
+                    continue
+                c, st, en, _ = body[g]
+                nb = len(range(-(-st // a.bin) * a.bin, en, a.bin))
+                idx = [k for gg, k in hits if gg == g]
+                if idx:
+                    p, q = pv[idx], adj[idx]
+                    rows.append([lab, g, str(nb), str(len(idx)), str(int((p < 0.05).sum())), "%.3g" % p.min(),
+                                 str(int((q <= a.fdr).sum())), "%.3g" % q.min()])
+                else:
+                    rows.append([lab, g, str(nb), "0", "0", "NA", "0", "NA"])
+        print("table\tgene\tbins_in_body\ttested\tp_lt_0.05\tmin_p\tbh_sig\tmin_padj")
+        for r in rows:
+            print("\t".join(r))
 
 if __name__ == "__main__":
     main()
