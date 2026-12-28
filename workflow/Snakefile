@@ -630,6 +630,12 @@ rule perm_sample_one:
         "python {BIN}/generate_perm_nulls.py --sheet {input.sheet} --out-dir {OUT}/perm "
         "--chrom-sizes {CS} --n-perms {params.n} --perm-index {wildcards.idx} "
         "--only-sample {wildcards.sample} "
+        # 2026-12-28 (K. E. Hayer + Claude): pass the panel. Without it the
+        # scorer falls back to its built-in six-track default (negative strand
+        # = track 3), so in any panel whose RNAseq - track is not third (the
+        # V1 / V1P panels: track 2) the permuted antisense track was dropped.
+        # No change for the six-track panel (RNAseq - is track 3 there).
+        "--categories {CATS} "
         "--blacklist {input.blacklist} --min-signal {params.minsig} "
         "--min-shift {params.shift} --seed {params.seed} "
         "{params.norm} --score-method %s %s %s "
