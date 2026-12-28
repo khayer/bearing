@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # ----------------------------------------------------------------------
 # File     : tile_scan.py
-# Version  : 1.0.0
-# Date     : 2026-12-27
+# Version  : 1.1.0
+# Date     : 2026-12-27 (1.1.0: --null-qcat, a null from given differential
+#            files, e.g. replicate against replicate; see NOTE below)
 # Authors  : Katharina E. Hayer (Nina) and Claude (Anthropic, Fable 5.2),
 #            co-created
 # ----------------------------------------------------------------------
@@ -39,6 +40,18 @@
 #   5. Called tiles (BH) are merged into regions; named regions of a
 #      regions file (name, chr:start-end) are reported with their best tile.
 #
+# NOTE (1.1.0, from the first real run): the permuted differential files are
+# NOT a usable null for tile counts. The circular shift breaks the
+# alignment between the two conditions, so whole gene bodies differ and
+# single tiles reach 250 of 250 bins; no real tile can exceed that. The
+# permutation null answers "how large is a bin's difference between
+# unrelated positions", not "how many such bins cluster". For tiles use
+# --null-qcat with the replicate-against-replicate differential files of
+# the two conditions (<run>/calibration/<cond>/<cond>/observed/diff_*.qcat.bgz):
+# the same genome, the same genes, no difference in condition. Those are
+# single replicates (noisier than the mean of two), which makes the null
+# conservative.
+#
 # Limits, to state with any result
 #   - Pooling the null over tiles treats tiles as exchangeable. A tile with
 #     many tested bins can reach a larger count than one with few.
@@ -63,7 +76,7 @@ from multiprocessing import Pool
 
 import numpy as np
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 _G = {}
 
 
@@ -137,6 +150,9 @@ def main():
     ap.add_argument("--observed-qcat", default=None,
                     help="check mode: scan this differential qcat as if it were the observed data "
                          "(e.g. one permutation file, which is then left out of the null)")
+    ap.add_argument("--null-qcat", nargs="+", default=None,
+                    help="differential qcat files to use as the null INSTEAD of the permutation files, "
+                         "e.g. the replicate-against-replicate files of the calibration")
     ap.add_argument("--jobs", type=int, default=4)
     a = ap.parse_args()
 
@@ -190,9 +206,15 @@ def main():
     keep = sorted(set(chroms.tolist()))
     nstep = {c: int(starts[chroms == c].max()) // step + 1 for c in keep}
 
-    perm = sorted(glob.glob(os.path.join(a.run, "perm", "perm*", "diff_comparison",
-                                         "diff_%s.qcat.bgz" % a.contrast)),
-                  key=lambda p: int(re.search(r"perm(\d+)", p.split(os.sep)[-3]).group(1)))
+    if a.null_qcat:
+        perm = list(a.null_qcat)
+        for p in perm:
+            if not os.path.exists(p):
+                sys.exit("ERROR: --null-qcat file not found: %s" % p)
+    else:
+        perm = sorted(glob.glob(os.path.join(a.run, "perm", "perm*", "diff_comparison",
+                                             "diff_%s.qcat.bgz" % a.contrast)),
+                      key=lambda p: int(re.search(r"perm(\d+)", p.split(os.sep)[-3]).group(1)))
     if a.observed_qcat:
         perm = [p for p in perm if os.path.abspath(p) != os.path.abspath(a.observed_qcat)]
     if a.max_perms:
@@ -226,7 +248,7 @@ def main():
 
     # ---- null ----------------------------------------------------------
     print("tile_scan.py %s: %s, %d tested bins on kept chromosomes, %d with p < %g, threshold %.6f; "
-          "%d permutation files, %d jobs" % (VERSION, a.contrast, len(starts), int(below.sum()),
+          "%d null files, %d jobs" % (VERSION, a.contrast, len(starts), int(below.sum()),
                                              a.pthresh, thr, len(perm), a.jobs), file=sys.stderr)
     hist = np.zeros(1, dtype=np.int64)
     maxima, per_file = [], []
@@ -303,14 +325,16 @@ def main():
         w("tiles: %d bp, half-overlapping; chromosomes kept: %s" % (a.tile, a.keep_regex))
         w("observed: %d tested bins, %d with p < %g (%.2f%%); statistic threshold %.6f"
           % (len(starts), int(below.sum()), a.pthresh, 100.0 * below.mean(), thr))
-        w("null: %d permutation files; tested bins per file median %d; share at or above the threshold "
+        if a.null_qcat:
+            w("NULL FROM --null-qcat (not the permutations): %s" % ", ".join(a.null_qcat))
+        w("null: %d files; tested bins per file median %d; share at or above the threshold "
           "median %.2f%% (range %.2f-%.2f%%)"
           % (len(perm), int(np.median(null_tested)),
              100.0 * np.median(np.array(null_hit) / np.array(null_tested, dtype=float)),
              100.0 * min(h / float(t) for t, h in zip(null_tested, null_hit)),
              100.0 * max(h / float(t) for t, h in zip(null_tested, null_hit))))
         w("null tiles (with a tested bin), pooled: %d; smallest possible p_tile %.2g" % (n_null, 1.0 / (1 + n_null)))
-        w("largest tile count per permutation: median %d, 95th percentile %.1f, maximum %d"
+        w("largest tile count per null file: median %d, 95th percentile %.1f, maximum %d"
           % (int(np.median(maxima)), fwer, max(maxima)))
         w()
         w("observed tiles with a tested bin: %d" % len(rows))
