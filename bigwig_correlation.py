@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # ----------------------------------------------------------------------
 # File     : bigwig_correlation.py
-# Version  : 1.0.1
-# Date     : 2026-12-20 (1.0.1: relative BigWig paths resolve against
-#            --base-dir = data_dir of the workflow config, as in the Snakefile)
+# Version  : 1.1.0
+# Date     : 2026-12-27 (1.1.0: --qcat-results correlates the per-track
+#            BEARING SCORES of a finished run instead of the input BigWigs;
+#            1.0.1: relative BigWig paths resolve against --base-dir)
 # Authors  : Katharina E. Hayer (Nina) and Claude (Anthropic, Fable 5.2),
 #            co-created
 # ----------------------------------------------------------------------
@@ -25,6 +26,14 @@
 # sample or condition; other assay, other condition), the nearest neighbour
 # of every track, and how well a cut of the clustering tree matches assay
 # and condition (adjusted Rand index; 1 = identical grouping, 0 = chance).
+#
+# With --qcat-results FOLDER the same is done for the SCORES of a run: for
+# every sample of FOLDER/samples.qcat.tsv the per-track scores of
+# FOLDER/<sample>.qcat.bgz are summed per window (bins without a score count
+# as 0), so "tracks" are then score tracks. Use the same --tracks and
+# --bin-size to compare with the BigWig version. Spearman does not change
+# under a monotone transform, so a log transform of the RNA BigWigs leaves the
+# BigWig correlations as they are; it changes the scores.
 #
 # Window means come from the BigWig zoom levels by default (fast, little
 # disk reading; approximate). --exact reads the full-resolution data.
@@ -124,6 +133,66 @@ def track_vector(path, chroms, bin_size, exact):
     return np.concatenate(parts)
 
 
+def read_qcat_sheet(folder):
+    path = os.path.join(folder, "samples.qcat.tsv")
+    if not os.path.exists(path):
+        sys.exit("no samples.qcat.tsv in %s" % folder)
+    rows, header = [], None
+    with open(path) as fh:
+        for line in fh:
+            f = line.rstrip("\n").split("\t")
+            if header is None:
+                header = {h: i for i, h in enumerate(f)}
+                continue
+            if len(f) > max(header["sample"], header["condition"]) and f[header["sample"]]:
+                s = f[header["sample"]]
+                q = os.path.join(folder, s + ".qcat.bgz")
+                if not os.path.exists(q):
+                    sys.exit("missing score file: %s" % q)
+                rows.append((s, f[header["condition"]], q))
+    return rows
+
+
+PAIR = None
+
+
+def qcat_matrix(args):
+    """Per-track scores of one qcat summed per window: array [windows, tracks]."""
+    import gzip
+    import re
+    path, chroms, bin_size, n_tracks = args
+    pair = re.compile(r"\[(-?[0-9.eE+-]+),\s*(\d+)\]")
+    offset, start = {}, 0
+    for chrom, length in chroms:
+        n = length // bin_size
+        if n >= 1:
+            offset[chrom] = (start, n)
+            start += n
+    out = np.zeros((start, n_tracks), dtype=np.float64)
+    with gzip.open(path, "rt") as fh:
+        for line in fh:
+            if line[0] == "#":
+                continue
+            f = line.split("\t", 3)
+            if len(f) < 4 or f[0] not in offset:
+                continue
+            o, n = offset[f[0]]
+            w = int(f[1]) // bin_size
+            if w >= n:
+                continue
+            i = f[3].find("qcat:")
+            if i < 0:
+                i = f[3].find('"qcat"')
+                if i < 0:
+                    continue
+            j = f[3].find(",raw:", i)
+            for sc, tr in pair.findall(f[3][i:j] if j >= 0 else f[3][i:]):
+                t = int(tr) - 1
+                if 0 <= t < n_tracks:
+                    out[o + w, t] += float(sc)
+    return out
+
+
 def rank_columns(x):
     from scipy.stats import rankdata
     return np.column_stack([rankdata(x[:, j]) for j in range(x.shape[1])])
@@ -152,7 +221,10 @@ def write_matrix(path, labels, m):
 
 def main():
     ap = argparse.ArgumentParser(description="Correlation of the input BigWigs of a BEARING sample sheet")
-    ap.add_argument("--sheet", required=True)
+    ap.add_argument("--sheet", default=None, help="sample sheet with a bw column (input BigWigs)")
+    ap.add_argument("--qcat-results", default=None,
+                    help="results folder of a finished run: correlate its per-track scores instead")
+    ap.add_argument("--jobs", type=int, default=4, help="score files read in parallel (default 4)")
     ap.add_argument("--chrom-sizes", required=True)
     ap.add_argument("--tracks", default="ATAC,RNAseq +,RNAseq -,CTCF,Cohesin,H3K27ac",
                     help="track names in panel order, comma-separated")
@@ -165,16 +237,29 @@ def main():
     a = ap.parse_args()
 
     names = [t.strip() for t in a.tracks.split(",")]
-    rows = read_sheet(a.sheet, a.base_dir)
-    if not rows:
-        sys.exit("no sample rows in the sheet")
+    if bool(a.sheet) == bool(a.qcat_results):
+        sys.exit("give exactly one of --sheet and --qcat-results")
+    what = "BEARING scores" if a.qcat_results else "Input BigWigs"
     keep = ["chr%d" % i for i in range(1, 20)] + ["chrX"]
     chroms = read_chroms(a.chrom_sizes, keep)
     if not chroms:
         sys.exit("no chr1-19 / chrX in the chrom sizes file")
 
     labels, assay, cond, sample, files = [], [], [], [], []
-    for s, c, bws in rows:
+    if a.qcat_results:
+        qrows = read_qcat_sheet(a.qcat_results)
+        for s, c, _ in qrows:
+            for nm in names:
+                labels.append("%s | %s" % (s, nm))
+                assay.append(nm)
+                cond.append(c)
+                sample.append(s)
+        rows = qrows
+    else:
+        rows = read_sheet(a.sheet, a.base_dir)
+    if not rows:
+        sys.exit("no sample rows")
+    for s, c, bws in ([] if a.qcat_results else rows):
         if len(bws) != len(names):
             sys.exit("%s: %d BigWigs but %d track names" % (s, len(bws), len(names)))
         for nm, p in zip(names, bws):
@@ -185,23 +270,33 @@ def main():
             cond.append(c)
             sample.append(s)
             files.append(p)
-    n = len(files)
-    print("%d tracks, %d samples, window %d bp, %s" % (n, len(rows), a.bin_size,
-                                                       "exact" if a.exact else "zoom-level means"))
-    cols = []
-    for k, p in enumerate(files):
-        cols.append(track_vector(p, chroms, a.bin_size, a.exact))
-        print("  read %2d/%d %s" % (k + 1, n, os.path.basename(p)), flush=True)
-    x = np.column_stack(cols)
-    nz = (x > 0).any(axis=1)
+    n = len(labels)
+    how = "scores summed per window" if a.qcat_results else ("exact means" if a.exact else "zoom-level means")
+    print("%s: %d tracks, %d samples, window %d bp, %s" % (what, n, len(rows), a.bin_size, how), flush=True)
+    if a.qcat_results:
+        import multiprocessing as mp
+        jobs = [(q, chroms, a.bin_size, len(names)) for _, _, q in rows]
+        with mp.Pool(max(1, min(a.jobs, len(jobs)))) as pool:
+            mats = []
+            for k, m in enumerate(pool.imap(qcat_matrix, jobs)):
+                mats.append(m)
+                print("  read %2d/%d %s" % (k + 1, len(jobs), os.path.basename(jobs[k][0])), flush=True)
+        x = np.column_stack(mats)
+    else:
+        cols = []
+        for k, p in enumerate(files):
+            cols.append(track_vector(p, chroms, a.bin_size, a.exact))
+            print("  read %2d/%d %s" % (k + 1, n, os.path.basename(p)), flush=True)
+        x = np.column_stack(cols)
+    nz = (x != 0).any(axis=1)
     x = x[nz]
-    frac_nonzero = (x > 0).mean(axis=0)
+    frac_nonzero = (x != 0).mean(axis=0)
     constant = [labels[j] for j in range(n) if np.ptp(x[:, j]) == 0]
     if constant:
         sys.exit("track(s) without any signal: " + "; ".join(constant))
 
     spear = np.corrcoef(rank_columns(x), rowvar=False)
-    pear = np.corrcoef(np.log1p(x), rowvar=False)
+    pear = np.corrcoef(np.log1p(np.abs(x)), rowvar=False)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     write_matrix(a.out + ".spearman.tsv", labels, spear)
     write_matrix(a.out + ".pearson_log1p.tsv", labels, pear)
@@ -250,10 +345,10 @@ def main():
 
     with open(a.out + ".summary.txt", "w") as fh:
         w = lambda s="": fh.write(s + "\n")
-        w("bigwig_correlation.py 1.0.1")
-        w("sheet: %s" % os.path.abspath(a.sheet))
+        w("bigwig_correlation.py 1.1.0   %s" % what)
+        w("source: %s" % os.path.abspath(a.qcat_results or a.sheet))
         w("tracks: %d (%d samples x %d assays); window %d bp; %s; chr1-19 and chrX" % (
-            n, len(rows), len(names), a.bin_size, "exact means" if a.exact else "zoom-level means"))
+            n, len(rows), len(names), a.bin_size, how))
         w("windows used (nonzero in at least one track): %d of %d" % (int(nz.sum()), len(nz)))
         w()
         w("Spearman correlation of track pairs, by kind of pair")
@@ -310,8 +405,8 @@ def main():
     ax.set_yticks(range(n))
     ax.yaxis.tick_right()
     ax.set_yticklabels([labels[i] for i in order], fontsize=6)
-    ax.set_title("Input BigWigs: Spearman correlation, %d bp windows (order: average-linkage clustering)"
-                 % a.bin_size, fontsize=10)
+    ax.set_title("%s: Spearman correlation, %d bp windows (order: average-linkage clustering)"
+                 % (what, a.bin_size), fontsize=10)
     cax = fig.add_axes([0.05, 0.10, 0.25, 0.015])
     fig.colorbar(im, cax=cax, orientation="horizontal").set_label("Spearman correlation", fontsize=8)
     cax.tick_params(labelsize=7)
