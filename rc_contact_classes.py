@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # rc_contact_classes.py
 # Authors: Katharina E. Hayer (Nina) and Claude, co-created
-# Version: 1.0.0   Date: 2026-12-28
+# Version: 1.1.0   Date: 2026-12-28   (1.1.0: reads HiCExplorer .h5 maps through the hicmatrix package)
 #
 # Purpose
 #   Test of the homotypic-interaction reading at Tcrb (Allyn et al. 2025, Figure 5C):
@@ -38,7 +38,9 @@
 #     --null DN=DN_rep1.cool,DN_rep2.cool --null EbKO=EbKO_rep1.cool,EbKO_rep2.cool \
 #     --cbe annotations/cbe_mm10.bed --rna a_fwd.bw a_rev.bw b_fwd.bw b_rev.bw \
 #     --out rc_contact
-#   For .mcool give --resolution. Needs cooler, numpy, pandas, pyBigWig; scipy optional.
+#   For .mcool give --resolution. A path ending in .h5 is read as a HiCExplorer matrix
+#   (stored values are used as they are; needs the hicmatrix package, as h5_to_dchic.py).
+#   Needs cooler, numpy, pandas, pyBigWig; scipy optional.
 # ASCII only.
 
 import argparse
@@ -56,7 +58,7 @@ try:
 except ImportError:
     sys.exit("ERROR: this script needs the pyBigWig package")
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 
 def parse_region(text):
@@ -65,7 +67,42 @@ def parse_region(text):
     return chrom, int(a), int(b)
 
 
+class H5Map(object):
+    """A HiCExplorer .h5 matrix, read through hicmatrix (values as stored)."""
+
+    def __init__(self, path):
+        try:
+            from hicmatrix import HiCMatrix as hm
+        except ImportError:
+            sys.exit("ERROR: reading %s needs the hicmatrix package (it ships with HiCExplorer)" % path)
+        self.hic = hm.hiCMatrix(path)
+        ci = self.hic.cut_intervals
+        self.chroms = np.array([c[0].decode() if isinstance(c[0], bytes) else str(c[0]) for c in ci])
+        self.starts = np.array([int(c[1]) for c in ci])
+        ends = np.array([int(c[2]) for c in ci])
+        self.binsize = int(np.median(ends - self.starts))
+        nb = self.hic.nan_bins
+        self.nan = np.zeros(len(ci), dtype=bool)
+        if nb is not None and len(nb):
+            self.nan[np.asarray(nb, dtype=int)] = True
+
+    def chrom_matrix(self, chrom):
+        idx = np.where(self.chroms == chrom)[0]
+        if len(idx) == 0:
+            sys.exit("ERROR: no %s in the h5 map" % chrom)
+        lo, hi = idx.min(), idx.max() + 1
+        mat = self.hic.matrix.tocsr()[lo:hi, lo:hi].tocsr()
+        mat.data = np.nan_to_num(mat.data, nan=0.0)
+        from scipy.sparse import triu, tril
+        if tril(mat, k=-1).nnz == 0 and triu(mat, k=1).nnz > 0:
+            mat = (mat + triu(mat, k=1).T).tocsr()
+        valid = (~self.nan[lo:hi]) & (np.asarray(mat.sum(axis=1)).ravel() > 0)
+        return mat, valid, False, self.starts[lo:hi]
+
+
 def open_cool(path, resolution):
+    if path.endswith(".h5"):
+        return H5Map(path)
     if path.endswith(".mcool") or "::" in path:
         uri = path if "::" in path else "%s::/resolutions/%d" % (path, resolution)
         return cooler.Cooler(uri)
@@ -74,6 +111,8 @@ def open_cool(path, resolution):
 
 def load_chrom(clr, chrom, no_balance):
     """Sparse matrix of one chromosome, the valid-bin mask and whether it was balanced."""
+    if isinstance(clr, H5Map):
+        return clr.chrom_matrix(chrom)
     bins = clr.bins().fetch(chrom)
     balance = ("weight" in bins.columns) and (not no_balance)
     mat = clr.matrix(balance=balance, sparse=True).fetch(chrom).tocsr()
