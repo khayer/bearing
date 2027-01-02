@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # ----------------------------------------------------------------------
 # File     : gene_level_grouping.py
-# Version  : 1.0.0
-# Date     : 2026-12-30
+# Version  : 1.1.0
+# Date     : 2027-01-01
 # Authors  : Katharina E. Hayer (Nina) and Claude (Anthropic, Fable 5.2),
 #            co-created
 # ----------------------------------------------------------------------
@@ -59,6 +59,18 @@
 # (BH recomputed over the kept chromosomes), how many lie in a gene body or
 # promoter window of the GTF ("annotated") and how many do not; the same
 # inside --locus. A gene-level analysis cannot report the second kind.
+# 1.1.0: two more columns, in_promoter and in_pc_promoter = the bin start
+# lies in a promoter window (of any gene / of a protein-coding gene). This
+# is all that a promoter-based chromatin summary reads; a bin in a gene body
+# but in no promoter window is seen by the RNA feature only.
+# --stats-only makes this table without opening a BigWig (needs --gtf and
+# --stats; no --sheet, no --out).
+#
+# History: 1.0.0 (2026-12-30) first version; run on the production sheet,
+#   readout claude/gene_level_readout_2027-01-01.md (expectations a and d
+#   NOT met, b met at the point only, c met).
+# 1.1.0 (2027-01-01) promoter columns and --stats-only. No expectation is
+#   set for the promoter columns.
 #
 # EXPECTATIONS, fixed 2026-12-30 before any real output (Claude; Nina
 # agrees with (a)):
@@ -93,7 +105,7 @@ import sys
 
 import numpy as np
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 ASSAYS = ["RNA", "ATAC", "CTCF", "Cohesin", "H3K27ac"]
 
 
@@ -159,15 +171,15 @@ def mean_by_intervals(h, have, c, s, e):
     return tot / float(e - s)
 
 
-def merged_intervals(genes, up, down, only=None):
-    """{chrom: (starts, ends)} of gene bodies joined with promoter windows,
-    overlapping pieces merged."""
+def merged_intervals(genes, up, down, only=None, promoter_only=False):
+    """{chrom: (starts, ends)} of gene bodies joined with promoter windows
+    (or of the promoter windows alone), overlapping pieces merged."""
     by = {}
     for g in genes.values():
         if only and g[5] != only:
             continue
         a, b = promoter(g, up, down, 0)
-        by.setdefault(g[0], []).append((min(g[1], a), max(g[2], b)))
+        by.setdefault(g[0], []).append((a, b) if promoter_only else (min(g[1], a), max(g[2], b)))
     out = {}
     for c, iv in by.items():
         iv.sort()
@@ -206,6 +218,56 @@ def parse_region(text):
     return m.group(1), int(m.group(2).replace(",", "")), int(m.group(3).replace(",", ""))
 
 
+def stats_split(a, genes, keep, locus):
+    """Tested bins, bins with p < 0.05 and BH-significant bins inside and
+    outside the annotation; returns the printed rows."""
+    from housekeeping_gene_body import bh_adjust
+    iv_all = merged_intervals(genes, a.up, a.down)
+    iv_pc = merged_intervals(genes, a.up, a.down, only="protein_coding")
+    iv_pr = merged_intervals(genes, a.up, a.down, promoter_only=True)
+    iv_ppr = merged_intervals(genes, a.up, a.down, only="protein_coding", promoter_only=True)
+    out_rows = []
+    print("\n## tested bins inside and outside the annotation (gene bodies joined with promoter windows;")
+    print("## a bin counts where its start lies; BH recomputed over chromosomes matching %s)" % a.keep_regex)
+    print("table\tscope\tset\tbins\tin_any_gene\toutside_any_gene\tin_protein_coding\toutside_protein_coding\tin_promoter\tin_pc_promoter")
+    for path in a.stats:
+        cs, st, pv = [], [], []
+        with open(path) as fh:
+            hd = fh.readline().rstrip("\n").split("\t")
+            try:
+                ic, isx, ipv = hd.index("chrom"), hd.index("start"), hd.index("pval")
+            except ValueError:
+                sys.exit("ERROR: %s lacks chrom / start / pval in its header (has: %s)" % (path, ",".join(hd[:12])))
+            for l in fh:
+                f = l.rstrip("\n").split("\t")
+                if not keep.match(f[ic]):
+                    continue
+                cs.append(f[ic])
+                st.append(int(f[isx]))
+                pv.append(float(f[ipv]))
+        st = np.array(st, dtype=np.int64)
+        pv = np.array(pv, dtype=float)
+        cs = np.array(cs)
+        adj = bh_adjust(pv.copy())
+        in_all = inside(iv_all, cs, st)
+        in_pc = inside(iv_pc, cs, st)
+        in_pr = inside(iv_pr, cs, st)
+        in_ppr = inside(iv_ppr, cs, st)
+        lab = os.path.basename(path)
+        scopes = [("kept chromosomes", np.ones(len(pv), dtype=bool))]
+        if locus:
+            scopes.append((a.locus, (cs == locus[0]) & (st >= locus[1]) & (st < locus[2])))
+        for sname, sc in scopes:
+            for setname, sel in (("tested", sc), ("p<0.05", sc & (pv < 0.05)), ("BH<=%g" % a.fdr, sc & (adj <= a.fdr))):
+                n = int(sel.sum())
+                r = [lab, sname, setname, n, int((sel & in_all).sum()), int((sel & ~in_all).sum()),
+                     int((sel & in_pc).sum()), int((sel & ~in_pc).sum()), int((sel & in_pr).sum()),
+                     int((sel & in_ppr).sum())]
+                out_rows.append(r)
+                print("\t".join(str(t) for t in r))
+    return out_rows
+
+
 def run(a):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     try:
@@ -228,6 +290,14 @@ def run(a):
                 f = l.split()
                 if len(f) >= 2:
                     chrom_len[f[0]] = int(f[1])
+    if a.stats_only:
+        genes = read_genes(a.gtf, keep)
+        if not genes:
+            sys.exit("ERROR: no gene of the GTF is on a kept chromosome")
+        print("# gene_level_grouping.py %s, --stats-only" % VERSION)
+        print("# GTF %s: %d genes on chromosomes matching %s; promoter window TSS - %d to TSS + %d" % (
+            os.path.basename(a.gtf), len(genes), a.keep_regex, a.up, a.down))
+        return stats_split(a, genes, keep, parse_region(a.locus) if a.locus else None)
     rows = read_sheet(a.sheet, a.base_dir)
     if not rows:
         sys.exit("ERROR: no sample rows in %s" % a.sheet)
@@ -360,43 +430,7 @@ def run(a):
         print("# wrote %s" % path)
 
     if a.stats:
-        iv_all = merged_intervals(genes, a.up, a.down)
-        iv_pc = merged_intervals(genes, a.up, a.down, only="protein_coding")
-        print("\n## tested bins inside and outside the annotation (gene bodies joined with promoter windows;")
-        print("## a bin counts where its start lies; BH recomputed over chromosomes matching %s)" % a.keep_regex)
-        print("table\tscope\tset\tbins\tin_any_gene\toutside_any_gene\tin_protein_coding\toutside_protein_coding")
-        for path in a.stats:
-            cs, st, pv = [], [], []
-            with open(path) as fh:
-                hd = fh.readline().rstrip("\n").split("\t")
-                try:
-                    ic, isx, ipv = hd.index("chrom"), hd.index("start"), hd.index("pval")
-                except ValueError:
-                    sys.exit("ERROR: %s lacks chrom / start / pval in its header (has: %s)" % (path, ",".join(hd[:12])))
-                for l in fh:
-                    f = l.rstrip("\n").split("\t")
-                    if not keep.match(f[ic]):
-                        continue
-                    cs.append(f[ic])
-                    st.append(int(f[isx]))
-                    pv.append(float(f[ipv]))
-            st = np.array(st, dtype=np.int64)
-            pv = np.array(pv, dtype=float)
-            cs = np.array(cs)
-            adj = bh_adjust(pv.copy())
-            in_all = inside(iv_all, cs, st)
-            in_pc = inside(iv_pc, cs, st)
-            lab = os.path.basename(path)
-            scopes = [("kept chromosomes", np.ones(len(pv), dtype=bool))]
-            if locus:
-                scopes.append((a.locus, (cs == locus[0]) & (st >= locus[1]) & (st < locus[2])))
-            for sname, sc in scopes:
-                for setname, sel in (("tested", sc), ("p<0.05", sc & (pv < 0.05)), ("BH<=%g" % a.fdr, sc & (adj <= a.fdr))):
-                    n = int(sel.sum())
-                    print("%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d" % (lab, sname, setname, n, int((sel & in_all).sum()),
-                                                            int((sel & ~in_all).sum()), int((sel & in_pc).sum()),
-                                                            int((sel & ~in_pc).sum())))
-
+        stats_split(a, genes, keep, locus)
 
 def selftest():
     """Toy genome, 3 conditions x 2 replicates; checks the reading, the
@@ -467,6 +501,9 @@ def selftest():
         for c, s, e, _, _ in genes[:10]:
             fh.write("%s\t%d\t%d\t0.001\n" % (c, s + 1000, s + 1200)); truth[0] += 1
             fh.write("%s\t%d\t%d\t0.5\n" % (c, e + 3000, e + 3200)); truth[1] += 1
+        for c, s, e, strand, _ in genes[:10]:
+            t = s + 200 if strand == "+" else e - 400
+            fh.write("%s\t%d\t%d\t0.001\n" % (c, t, t + 200)); truth[0] += 1
     # 1. the fast mean equals the interval mean
     h = pyBigWig.open(os.path.join(d, "DN_rep1_RNAm.bw"))
     hv = h.chroms()
@@ -485,8 +522,14 @@ def selftest():
                             tracks="ATAC,RNAp,RNAm,CTCF,Cohesin,H3K27ac", rna_plus="RNAp", rna_minus="RNAm",
                             up=1000, down=500, keep_regex="^chr[0-9]+$", biotype=None, chrom_sizes=os.path.join(d, "sizes"),
                             contrast=["DN,EbKO"], locus="chr1:0-50000", top=5, stats=[os.path.join(d, "diff.stats.tsv")],
-                            fdr=0.05, out=out)
+                            fdr=0.05, out=out, stats_only=False)
     run(ns)
+    ns.stats_only = True
+    sr = run(ns)
+    got = [r[3:] for r in sr if r[1] == "kept chromosomes" and r[2] == "tested"][0]
+    print("selftest 4: tested bins [all, in gene, outside, in pc, outside pc, in promoter, in pc promoter] = %s "
+          "(planted: 30 tested, 20 in a gene, 10 outside, 10 in a promoter)" % got)
+    ok4 = got[0] == 30 and got[1] == 20 and got[2] == 10 and got[5] == 10
     z = np.load(out + ".chromstats.npz")
     m = np.loadtxt(out + ".spearman.tsv", skiprows=1, usecols=range(1, 31), delimiter="\t")
     ok = ok and m.shape == (30, 30) and np.allclose(np.diag(m), 1.0, atol=1e-4) and len(z["chroms"]) == 3
@@ -497,7 +540,7 @@ def selftest():
     j = hd.index("RNA_log2")
     best = max(rowsx, key=lambda r: abs(float(r[j])))
     print("selftest 3: largest RNA change is %s (planted: G4), truth of the bin split %s" % (best[1], truth))
-    ok = ok and best[1] == "G4"
+    ok = ok and best[1] == "G4" and ok4
     print("SELFTEST %s (files in %s)" % ("PASSED" if ok else "FAILED", d))
     return 0 if ok else 1
 
@@ -522,11 +565,12 @@ def main():
     ap.add_argument("--top", type=int, default=25)
     ap.add_argument("--stats", nargs="*", default=[])
     ap.add_argument("--fdr", type=float, default=0.05)
+    ap.add_argument("--stats-only", action="store_true", help="only the annotation split of --stats; no BigWig is opened")
     ap.add_argument("--out")
     a = ap.parse_args()
     if a.selftest:
         sys.exit(selftest())
-    for need in ("sheet", "gtf", "out"):
+    for need in (("gtf", "stats") if a.stats_only else ("sheet", "gtf", "out")):
         if not getattr(a, need):
             sys.exit("ERROR: --%s is required" % need)
     run(a)
